@@ -62,7 +62,8 @@
     reader: document.getElementById("view-reader"),
     chrome: document.getElementById("view-chrome"),
     notes: document.getElementById("view-notes"),
-    clock: document.getElementById("view-clock")
+    clock: document.getElementById("view-clock"),
+    cookies: document.getElementById("view-cookies")
   };
 
   var clockTime = document.getElementById("clock-time");
@@ -112,6 +113,13 @@
   var ckPomoTime = document.getElementById("ck-pomo-time");
   var ckPomoToggle = document.getElementById("ck-pomo-toggle");
   var ckPomoStatus = document.getElementById("ck-pomo-status");
+
+  var ck2Status = document.getElementById("ck2-status");
+  var ck2File = document.getElementById("ck2-file");
+  var ck2Text = document.getElementById("ck2-text");
+  var ck2B64Wrap = document.getElementById("ck2-b64-wrap");
+  var ck2B64 = document.getElementById("ck2-b64");
+  var ck2CopyBtn = document.getElementById("ck2-copy-btn");
 
   function trimStr(s) {
     return (s || "").replace(/^\s+|\s+$/g, "");
@@ -301,8 +309,9 @@
   }
 
   function setDockActive(name) {
+    var ytActive = name === "youtube" || name === "cookies";
     document.getElementById("dock-home").className = name === "home" ? "dock-btn active" : "dock-btn";
-    document.getElementById("dock-yt").className = name === "youtube" ? "dock-btn active" : "dock-btn";
+    document.getElementById("dock-yt").className = ytActive ? "dock-btn active" : "dock-btn";
     document.getElementById("dock-reader").className = name === "reader" ? "dock-btn active" : "dock-btn";
     document.getElementById("dock-chrome").className = name === "chrome" ? "dock-btn active" : "dock-btn";
     document.getElementById("dock-clock").className = name === "clock" ? "dock-btn active" : "dock-btn";
@@ -370,7 +379,25 @@
       startDeskClock();
     } else if (name === "notes") {
       initNotesView();
+    } else if (name === "cookies") {
+      loadCookiesStatus();
     }
+  }
+
+  /* YouTube Cookies View */
+  function loadCookiesStatus() {
+    ck2Status.innerHTML = "Đang kiểm tra trạng thái cookies...";
+    xhrJson("GET", "/api/yt/cookies/status", null, 8000, function (err, data) {
+      if (err) {
+        ck2Status.innerHTML = "Không kiểm tra được trạng thái: " + err;
+        return;
+      }
+      if (data && data.configured) {
+        ck2Status.innerHTML = "Đã nạp Cookies (nguồn: " + (data.source === "env" ? "YT_COOKIES_B64" : "tải lên") + ")";
+      } else {
+        ck2Status.innerHTML = "Chưa có Cookies YouTube. Hãy chọn file cookies.txt hoặc dán bên dưới.";
+      }
+    });
   }
 
   /* YouTube Pro */
@@ -1072,6 +1099,9 @@
     ytSbBtn.innerHTML = skipAdsEnabled ? "Bỏ QC: BẬT" : "Bỏ QC: TẮT";
     ytSbBtn.className = skipAdsEnabled ? "btn btn-on" : "btn";
   };
+  document.getElementById("yt-cookies-btn").onclick = function () {
+    showView("cookies");
+  };
   ytAutoBtn.onclick = function () {
     autoplayEnabled = !autoplayEnabled;
     ytAutoBtn.innerHTML = autoplayEnabled ? "Tự phát: BẬT" : "Tự phát: TẮT";
@@ -1376,6 +1406,60 @@
     ckPomoToggle.innerHTML = "Bắt đầu";
     ckPomoStatus.innerHTML = "";
     updateDeskClock();
+  };
+
+  /* Cookies Settings Events */
+  document.getElementById("ck2-home-btn").onclick = function () { showView("home"); };
+  document.getElementById("ck2-yt-btn").onclick = function () { showView("youtube"); };
+  ck2File.onchange = function () {
+    var f = ck2File.files && ck2File.files[0];
+    if (!f || !window.FileReader) { return; }
+    var reader = new FileReader();
+    reader.onload = function (ev) {
+      ck2Text.value = (ev && ev.target && ev.target.result) ? ev.target.result : "";
+      ck2Status.innerHTML = "Đã đọc file " + f.name + ". Bấm 'Lưu & Dùng ngay' để kích hoạt.";
+    };
+    reader.readAsText(f);
+  };
+  document.getElementById("ck2-save-btn").onclick = function () {
+    var raw = trimStr(ck2Text.value);
+    if (!raw) {
+      ck2Status.innerHTML = "Hãy chọn file cookies.txt hoặc dán nội dung vào ô trên.";
+      return;
+    }
+    ck2Status.innerHTML = "Đang lưu cookies...";
+    xhrJson("POST", "/api/yt/cookies", { text: raw }, 12000, function (err, data) {
+      if (err || !data) {
+        ck2Status.innerHTML = "Lỗi lưu cookies: " + (err || "Không xác định");
+        return;
+      }
+      ck2Status.innerHTML = "Đã lưu & kích hoạt " + (data.lines || 0) + " dòng cookies! Có thể quay lại YouTube phát video ngay.";
+      if (data.base64) {
+        ck2B64.value = data.base64;
+        ck2B64Wrap.style.display = "block";
+      }
+    });
+  };
+  document.getElementById("ck2-clear-btn").onclick = function () {
+    xhrJson("POST", "/api/yt/cookies/clear", {}, 8000, function (err) {
+      if (err) {
+        ck2Status.innerHTML = "Lỗi xóa cookies: " + err;
+        return;
+      }
+      ck2Text.value = "";
+      ck2B64.value = "";
+      ck2B64Wrap.style.display = "none";
+      ck2Status.innerHTML = "Đã xóa Cookies YouTube.";
+    });
+  };
+  ck2CopyBtn.onclick = function () {
+    ck2B64.focus();
+    ck2B64.select();
+    try {
+      document.execCommand("copy");
+      ck2CopyBtn.innerHTML = "Đã copy!";
+      setTimeout(function () { ck2CopyBtn.innerHTML = "Copy YT_COOKIES_B64"; }, 1500);
+    } catch (e) {}
   };
 
   /* Startup */

@@ -168,6 +168,7 @@
         <div class="toolbar-cell toolbar-shrink">
           <button type="button" id="yt-quality-btn" class="btn btn-accent">360p</button>
           <button type="button" id="yt-sb-btn" class="btn btn-on">Bỏ QC: BẬT</button>
+          <button type="button" id="yt-cookies-btn" class="btn">&#9881; Cookies</button>
         </div>
       </div>
 
@@ -348,6 +349,47 @@
             <button type="button" id="ck-pomo-reset" class="btn">Đặt lại</button>
           </div>
           <div id="ck-pomo-status" class="ck-pomo-status"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- COOKIES SETTINGS VIEW -->
+    <div id="view-cookies" class="view">
+      <div class="toolbar">
+        <div class="toolbar-cell toolbar-shrink">
+          <button type="button" id="ck2-home-btn" class="btn">Home</button>
+          <button type="button" id="ck2-yt-btn" class="btn">&#9664; YouTube</button>
+        </div>
+        <div class="toolbar-cell toolbar-grow">
+          <span class="toolbar-title">Cookies YouTube (Cloud)</span>
+        </div>
+      </div>
+
+      <div class="ck2-body">
+        <div class="ck2-box">
+          <div id="ck2-status" class="ck2-status">Đang kiểm tra trạng thái cookies...</div>
+          <div class="ck2-guide">
+            <div><strong>Cách làm nhanh (không cần gõ lệnh):</strong></div>
+            <div>1. Trên Chrome/Edge máy tính, cài extension <em>Get cookies.txt LOCALLY</em>.</div>
+            <div>2. Mở <em>youtube.com</em> (nên dùng tài khoản Google phụ), bấm icon extension để tải file <code>cookies.txt</code>.</div>
+            <div>3. Mở chính trang web này trên máy tính, bấm <strong>Chọn file cookies.txt</strong> bên dưới rồi bấm <strong>Lưu &amp; Dùng ngay</strong>.</div>
+          </div>
+
+          <div class="ck2-file-row">
+            <input type="file" id="ck2-file" accept=".txt,text/plain" class="ck2-file-input">
+          </div>
+          <textarea id="ck2-text" class="ck2-textarea" placeholder="Hoặc dán trực tiếp nội dung file cookies.txt vào đây..."></textarea>
+
+          <div class="ck2-actions">
+            <button type="button" id="ck2-save-btn" class="btn btn-primary">Lưu &amp; Dùng ngay</button>
+            <button type="button" id="ck2-clear-btn" class="btn btn-danger">Xóa Cookies</button>
+          </div>
+
+          <div id="ck2-b64-wrap" class="ck2-b64-wrap" style="display:none;">
+            <div class="ck2-b64-note">Đã kích hoạt ngay! Để không bị mất khi Render ngủ/khởi động lại, hãy copy chuỗi bên dưới dán vào Render &rarr; Environment &rarr; Key <code>YT_COOKIES_B64</code>:</div>
+            <textarea id="ck2-b64" class="ck2-textarea ck2-b64-box" readonly="readonly"></textarea>
+            <button type="button" id="ck2-copy-btn" class="btn btn-on">Copy YT_COOKIES_B64</button>
+          </div>
         </div>
       </div>
     </div>

@@ -27,11 +27,16 @@ const HLS_POLL_INTERVAL: Duration = Duration::from_millis(200);
 pub struct YoutubeService {
     yt_dlp: Option<PathBuf>,
     ffmpeg: Option<PathBuf>,
-    cookies_path: Option<PathBuf>,
+    cookies_state: StdMutex<Option<(PathBuf, &'static str)>>,
     http: reqwest::Client,
     thumb_cache: StdMutex<HashMap<String, Vec<u8>>>,
     prepare_lock: Mutex<()>,
     active_ffmpeg: Mutex<Option<Child>>,
+}
+
+#[derive(Deserialize)]
+struct CookiesSaveRequest {
+    text: String,
 }
 
 #[derive(Deserialize)]
@@ -111,26 +116,30 @@ impl YoutubeService {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
-        let cookies_path = std::env::var("YT_COOKIES_B64")
+        let cookies_state = std::env::var("YT_COOKIES_B64")
             .ok()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
             .and_then(|b64| decode_base64(&b64))
             .filter(|bytes| !bytes.is_empty())
             .and_then(|bytes| {
-                let path = std::env::temp_dir().join("ipad-hub-yt-cookies.txt");
-                std::fs::write(&path, bytes).ok().map(|()| path)
+                let path = cookies_file_path();
+                std::fs::write(&path, bytes).ok().map(|()| (path, "env"))
             });
 
         Self {
             yt_dlp: resolve_tool("YT_DLP_PATH", "yt-dlp", &yt_dlp_fallbacks),
             ffmpeg: resolve_tool("FFMPEG_PATH", "ffmpeg", &ffmpeg_fallbacks),
-            cookies_path,
+            cookies_state: StdMutex::new(cookies_state),
             http,
             thumb_cache: StdMutex::new(HashMap::new()),
             prepare_lock: Mutex::new(()),
             active_ffmpeg: Mutex::new(None),
         }
+    }
+
+    fn active_cookies_path(&self) -> Option<PathBuf> {
+        self.cookies_state.lock().unwrap().as_ref().map(|(p, _)| p.clone())
     }
 
     pub fn is_yt_dlp_available(&self) -> bool {
@@ -162,6 +171,9 @@ pub fn router(service: Arc<YoutubeService>) -> Router {
         .route("/api/yt/sponsors/:id", get(handle_sponsors))
         .route("/api/yt/prepare/:id", post(handle_prepare))
         .route("/api/yt/hls/:key/:file", get(handle_hls))
+        .route("/api/yt/cookies/status", get(handle_cookies_status))
+        .route("/api/yt/cookies", post(handle_cookies_save))
+        .route("/api/yt/cookies/clear", post(handle_cookies_clear))
         .with_state(service)
 }
 
@@ -208,6 +220,10 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
 
 fn hls_root_dir() -> PathBuf {
     std::env::temp_dir().join("ipad-hub-hls")
+}
+
+fn cookies_file_path() -> PathBuf {
+    std::env::temp_dir().join("ipad-hub-yt-cookies.txt")
 }
 
 pub fn validate_video_id(id: &str) -> bool {
@@ -301,6 +317,52 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(TBL[(b0 >> 2) as usize] as char);
+        out.push(TBL[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TBL[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TBL[(b2 & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn validate_netscape_cookies(text: &str) -> Result<usize, &'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("Nội dung cookies trống");
+    }
+    if trimmed.len() > 256 * 1024 {
+        return Err("File cookies quá lớn (tối đa 256KB)");
+    }
+    let count = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && (!line.starts_with('#') || line.starts_with("#HttpOnly_"))
+                && line.bytes().filter(|&b| b == b'\t').count() >= 6
+        })
+        .count();
+    if count == 0 {
+        return Err("Không thấy dòng cookies hợp lệ (cần định dạng Netscape cookies.txt)");
+    }
+    Ok(count)
 }
 
 fn parse_duration_val(val: Option<&Value>) -> Option<u64> {
@@ -580,9 +642,10 @@ async fn handle_search(
         extract_video_id_from_url(q)
     };
 
+    let cookies_path = svc.active_cookies_path();
     if let Some(id) = direct_id {
         if let Some(yt_dlp) = svc.yt_dlp.as_ref() {
-            let mut cmd = yt_dlp_command(yt_dlp, svc.cookies_path.as_deref());
+            let mut cmd = yt_dlp_command(yt_dlp, cookies_path.as_deref());
             let watch_url = format!("https://www.youtube.com/watch?v={id}");
             cmd.args(["--dump-single-json", "--no-warnings", "--", &watch_url]);
             if let Ok(out) = run_yt_dlp(cmd, 15).await {
@@ -613,7 +676,7 @@ async fn handle_search(
     let Some(yt_dlp) = svc.yt_dlp.as_ref() else {
         return json_error(StatusCode::SERVICE_UNAVAILABLE, "yt-dlp not found");
     };
-    let mut cmd = yt_dlp_command(yt_dlp, svc.cookies_path.as_deref());
+    let mut cmd = yt_dlp_command(yt_dlp, cookies_path.as_deref());
     cmd.args([
         "--dump-single-json",
         "--flat-playlist",
@@ -928,7 +991,8 @@ async fn handle_prepare(
     };
     let watch_url = format!("https://www.youtube.com/watch?v={id}");
 
-    let mut cmd = yt_dlp_command(yt_dlp, svc.cookies_path.as_deref());
+    let cookies_path = svc.active_cookies_path();
+    let mut cmd = yt_dlp_command(yt_dlp, cookies_path.as_deref());
     cmd.args(["--socket-timeout", "10"]);
     cmd.args([
         "--no-playlist",
@@ -1187,6 +1251,49 @@ async fn handle_hls(
         .into_response()
 }
 
+async fn handle_cookies_status(State(svc): State<Arc<YoutubeService>>) -> Response {
+    let source = svc
+        .cookies_state
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|(_, src)| *src)
+        .unwrap_or("none");
+    (
+        StatusCode::OK,
+        Json(json!({ "configured": source != "none", "source": source })),
+    )
+        .into_response()
+}
+
+async fn handle_cookies_save(
+    State(svc): State<Arc<YoutubeService>>,
+    Json(req): Json<CookiesSaveRequest>,
+) -> Response {
+    let lines = match validate_netscape_cookies(&req.text) {
+        Ok(n) => n,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, msg),
+    };
+    let normalized = format!("{}\n", req.text.trim());
+    let path = cookies_file_path();
+    if let Err(e) = tokio::fs::write(&path, normalized.as_bytes()).await {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Lỗi ghi cookies: {e}"));
+    }
+    *svc.cookies_state.lock().unwrap() = Some((path, "upload"));
+    let base64 = encode_base64(normalized.as_bytes());
+    (
+        StatusCode::OK,
+        Json(json!({ "ok": true, "lines": lines, "base64": base64 })),
+    )
+        .into_response()
+}
+
+async fn handle_cookies_clear(State(svc): State<Arc<YoutubeService>>) -> Response {
+    let _ = tokio::fs::remove_file(cookies_file_path()).await;
+    *svc.cookies_state.lock().unwrap() = None;
+    (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1364,5 +1471,18 @@ mod tests {
         assert_eq!(items[1].channel, "LiveChan");
         assert_eq!(items[1].duration, "");
         assert_eq!(items[1].duration_secs, None);
+    }
+
+    #[test]
+    fn test_cookies_validation_and_base64() {
+        let raw = b"# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t1900000000\tSID\tabc123\n#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t1900000000\tHSID\txyz\n";
+        let b64 = encode_base64(raw);
+        assert_eq!(decode_base64(&b64).as_deref(), Some(raw.as_slice()));
+
+        let text = std::str::from_utf8(raw).unwrap();
+        assert_eq!(validate_netscape_cookies(text), Ok(2));
+        assert!(validate_netscape_cookies("").is_err());
+        assert!(validate_netscape_cookies("just random text without tabs").is_err());
+        assert!(validate_netscape_cookies("# only comment\n").is_err());
     }
 }
