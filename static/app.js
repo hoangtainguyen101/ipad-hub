@@ -509,11 +509,11 @@
     ytPlayBtn.style.display = "none";
     clearNode(ytNowTitle);
     ytNowTitle.appendChild(document.createTextNode(currentYtTitle));
-    ytStatus.innerHTML = reqStart > 0 ? ("Đang tua tới " + formatSec(reqStart) + "...") : "Đang chuẩn bị luồng cho iPad...";
+    ytStatus.innerHTML = reqStart > 0 ? ("Đang tua tới " + formatSec(reqStart) + "...") : "Đang chuẩn bị luồng (cloud miễn phí có thể mất 15-35s lần đầu)...";
     updateFavBtn();
 
     var url = "/api/yt/prepare/" + encodeURIComponent(id) + "?quality=" + ytQuality + "&start=" + reqStart;
-    xhrJson("POST", url, null, 35000, function (err, data) {
+    xhrJson("POST", url, null, 85000, function (err, data) {
       if (mySeq !== prepareSeq) {
         return;
       }

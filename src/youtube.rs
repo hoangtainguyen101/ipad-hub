@@ -21,8 +21,20 @@ use tokio::{
 };
 
 const THUMB_CACHE_MAX: usize = 64;
-const HLS_READY_TIMEOUT: Duration = Duration::from_secs(25);
+const STREAM_CACHE_MAX: usize = 16;
+const STREAM_CACHE_TTL: Duration = Duration::from_secs(600);
+const HLS_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const HLS_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+#[derive(Clone)]
+struct CachedStream {
+    title: String,
+    vcodec: String,
+    acodec: String,
+    duration_secs: Option<u64>,
+    urls: Vec<String>,
+    cached_at: Instant,
+}
 
 pub struct YoutubeService {
     yt_dlp: Option<PathBuf>,
@@ -30,6 +42,7 @@ pub struct YoutubeService {
     cookies_state: StdMutex<Option<(PathBuf, &'static str, usize)>>,
     http: reqwest::Client,
     thumb_cache: StdMutex<HashMap<String, Vec<u8>>>,
+    stream_cache: StdMutex<HashMap<String, CachedStream>>,
     prepare_lock: Mutex<()>,
     active_ffmpeg: Mutex<Option<Child>>,
 }
@@ -116,18 +129,43 @@ impl YoutubeService {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
-        let cookies_state = std::env::var("YT_COOKIES_B64")
+        let env_raw = std::env::var("YT_COOKIES_B64")
             .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .and_then(|b64| decode_base64(&b64))
-            .filter(|bytes| !bytes.is_empty())
-            .and_then(|bytes| {
-                let text = String::from_utf8_lossy(&bytes);
-                let lines = validate_netscape_cookies(&text).unwrap_or(0);
-                let path = cookies_file_path();
-                std::fs::write(&path, &bytes).ok().map(|()| (path, "env", lines))
-            });
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| std::env::var("YT_COOKIES").ok().filter(|v| !v.trim().is_empty()));
+
+        let cookies_state = match env_raw {
+            None => {
+                println!("[YT] No YT_COOKIES_B64 env var set");
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+                None
+            }
+            Some(raw) => match parse_env_cookies_value(&raw) {
+                Some((text, lines)) => {
+                    let path = cookies_file_path();
+                    match std::fs::write(&path, text.as_bytes()) {
+                        Ok(()) => {
+                            println!("[YT] Cookies loaded from env ({lines} lines)");
+                            let _ = std::io::Write::flush(&mut std::io::stdout());
+                            Some((path, "env", lines))
+                        }
+                        Err(e) => {
+                            println!("[YT] Failed to write env cookies: {e}");
+                            let _ = std::io::Write::flush(&mut std::io::stdout());
+                            None
+                        }
+                    }
+                }
+                None => {
+                    println!(
+                        "[YT] YT_COOKIES_B64 set (len={}) but invalid/empty",
+                        raw.trim().len()
+                    );
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                    None
+                }
+            },
+        };
 
         Self {
             yt_dlp: resolve_tool("YT_DLP_PATH", "yt-dlp", &yt_dlp_fallbacks),
@@ -135,6 +173,7 @@ impl YoutubeService {
             cookies_state: StdMutex::new(cookies_state),
             http,
             thumb_cache: StdMutex::new(HashMap::new()),
+            stream_cache: StdMutex::new(HashMap::new()),
             prepare_lock: Mutex::new(()),
             active_ffmpeg: Mutex::new(None),
         }
@@ -365,6 +404,30 @@ fn validate_netscape_cookies(text: &str) -> Result<usize, &'static str> {
         return Err("Không thấy dòng cookies hợp lệ (cần định dạng Netscape cookies.txt)");
     }
     Ok(count)
+}
+
+fn parse_env_cookies_value(raw: &str) -> Option<(String, usize)> {
+    let trimmed = raw.trim();
+    let unquoted = if (trimmed.starts_with('"') && trimmed.ends_with('"'))
+        || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
+    {
+        trimmed[1..trimmed.len() - 1].trim()
+    } else {
+        trimmed
+    };
+    if unquoted.is_empty() {
+        return None;
+    }
+    if let Ok(lines) = validate_netscape_cookies(unquoted) {
+        return Some((format!("{unquoted}\n"), lines));
+    }
+    let bytes = decode_base64(unquoted)?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    let lines = validate_netscape_cookies(&text).ok()?;
+    Some((format!("{}\n", text.trim()), lines))
 }
 
 fn parse_duration_val(val: Option<&Value>) -> Option<u64> {
@@ -986,77 +1049,114 @@ async fn handle_prepare(
     let hls_root = hls_root_dir();
     let _ = tokio::fs::remove_dir_all(&hls_root).await;
 
-    let fmt = match quality {
-        "audio" => "bestaudio[acodec^=mp4a][protocol^=http][protocol!=m3u8_native][protocol!=m3u8]/bestaudio[acodec^=mp4a]/bestaudio",
-        "720" => "bestvideo[vcodec^=avc1][height<=720][fps<=30][protocol^=http][protocol!=m3u8_native][protocol!=m3u8]+bestaudio[acodec^=mp4a][protocol^=http][protocol!=m3u8_native][protocol!=m3u8]/bestvideo[vcodec^=avc1][height<=720][fps<=30]+bestaudio/bestvideo[vcodec^=avc1][height<=720]+bestaudio/18/best[height<=720]/best",
-        _ => "bestvideo[vcodec^=avc1][height<=360][protocol^=http][protocol!=m3u8_native][protocol!=m3u8]+bestaudio[acodec^=mp4a][protocol^=http][protocol!=m3u8_native][protocol!=m3u8]/18/bestvideo[vcodec^=avc1][height<=480]+bestaudio[acodec^=mp4a]/bestvideo[vcodec^=avc1][height<=480]+bestaudio/best[height<=480]/best",
-    };
-    let watch_url = format!("https://www.youtube.com/watch?v={id}");
+    let cache_key = format!("{id}_{quality}");
+    let cached = svc
+        .stream_cache
+        .lock()
+        .unwrap()
+        .get(&cache_key)
+        .filter(|c| c.cached_at.elapsed() < STREAM_CACHE_TTL)
+        .cloned();
 
-    let cookies_path = svc.active_cookies_path();
-    let mut cmd = yt_dlp_command(yt_dlp, cookies_path.as_deref());
-    cmd.args(["--socket-timeout", "10"]);
-    cmd.args([
-        "--no-playlist",
-        "--no-warnings",
-        "--print",
-        "%(title)s",
-        "--print",
-        "%(vcodec)s",
-        "--print",
-        "%(acodec)s",
-        "--print",
-        "%(duration)s",
-        "-g",
-        "-f",
-        fmt,
-        "--",
-        &watch_url,
-    ]);
+    let (title, vcodec, acodec, duration_secs, urls) = if let Some(c) = cached {
+        (c.title, c.vcodec, c.acodec, c.duration_secs, c.urls)
+    } else {
+        let fmt = match quality {
+            "audio" => "bestaudio[acodec^=mp4a][protocol^=http][protocol!=m3u8_native][protocol!=m3u8]/bestaudio[acodec^=mp4a]/bestaudio",
+            "720" => "bestvideo[vcodec^=avc1][height<=720][fps<=30][protocol^=http][protocol!=m3u8_native][protocol!=m3u8]+bestaudio[acodec^=mp4a][protocol^=http][protocol!=m3u8_native][protocol!=m3u8]/bestvideo[vcodec^=avc1][height<=720][fps<=30]+bestaudio/bestvideo[vcodec^=avc1][height<=720]+bestaudio/18/best[height<=720]/best",
+            _ => "bestvideo[vcodec^=avc1][height<=360][protocol^=http][protocol!=m3u8_native][protocol!=m3u8]+bestaudio[acodec^=mp4a][protocol^=http][protocol!=m3u8_native][protocol!=m3u8]/18/bestvideo[vcodec^=avc1][height<=480]+bestaudio[acodec^=mp4a]/bestvideo[vcodec^=avc1][height<=480]+bestaudio/best[height<=480]/best",
+        };
+        let watch_url = format!("https://www.youtube.com/watch?v={id}");
 
-    let out = match run_yt_dlp(cmd, 20).await {
-        Ok(o) => o,
-        Err((status, msg)) => return json_error(status, msg),
-    };
-    if !out.status.success() {
-        let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        println!(
-            "[YT] yt-dlp err (cookies={}): {}",
-            cookies_path.is_some(),
-            err_txt
-        );
-        let _ = std::io::Write::flush(&mut std::io::stdout());
-        let snippet: String = err_txt
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(180)
-            .collect();
-        let err_lower = err_txt.to_ascii_lowercase();
-        if err_lower.contains("sign in to confirm")
-            || err_lower.contains("not a bot")
-            || err_lower.contains("429")
-            || err_lower.contains("bot")
-        {
-            let msg = if cookies_path.is_some() {
-                format!("YouTube từ chối cookies trên IP cloud (thử xuất lại từ tab ẩn danh rồi đóng tab, hoặc dùng qua PC): {snippet}")
-            } else {
-                "YouTube đang chặn IP server cloud (bot-check). Hãy nạp Cookies ở nút ⚙ Cookies hoặc xem qua PC ở nhà.".to_string()
-            };
-            return json_error(StatusCode::BAD_GATEWAY, msg);
+        let cookies_path = svc.active_cookies_path();
+        let mut cmd = yt_dlp_command(yt_dlp, cookies_path.as_deref());
+        cmd.args([
+            "--socket-timeout",
+            "10",
+            "--extractor-args",
+            "youtube:skip=translated_subs",
+        ]);
+        cmd.args([
+            "--no-playlist",
+            "--no-warnings",
+            "--print",
+            "%(title)s",
+            "--print",
+            "%(vcodec)s",
+            "--print",
+            "%(acodec)s",
+            "--print",
+            "%(duration)s",
+            "-g",
+            "-f",
+            fmt,
+            "--",
+            &watch_url,
+        ]);
+
+        let out = match run_yt_dlp(cmd, 55).await {
+            Ok(o) => o,
+            Err((status, msg)) => return json_error(status, msg),
+        };
+        if !out.status.success() {
+            let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            println!(
+                "[YT] yt-dlp err (cookies={}): {}",
+                cookies_path.is_some(),
+                err_txt
+            );
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            let snippet: String = err_txt
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(180)
+                .collect();
+            let err_lower = err_txt.to_ascii_lowercase();
+            if err_lower.contains("sign in to confirm")
+                || err_lower.contains("not a bot")
+                || err_lower.contains("429")
+                || err_lower.contains("bot")
+            {
+                let msg = if cookies_path.is_some() {
+                    format!("YouTube từ chối cookies trên IP cloud (thử xuất lại từ tab ẩn danh rồi đóng tab, hoặc dùng qua PC): {snippet}")
+                } else {
+                    "YouTube đang chặn IP server cloud (bot-check). Hãy nạp Cookies ở nút ⚙ Cookies hoặc xem qua PC ở nhà.".to_string()
+                };
+                return json_error(StatusCode::BAD_GATEWAY, msg);
+            }
+            return json_error(
+                StatusCode::BAD_GATEWAY,
+                if snippet.is_empty() { "Failed to resolve video streams".into() } else { snippet },
+            );
         }
-        return json_error(
-            StatusCode::BAD_GATEWAY,
-            if snippet.is_empty() { "Failed to resolve video streams".into() } else { snippet },
-        );
-    }
 
-    let (title, vcodec, acodec, duration_secs, urls) =
-        match parse_yt_dlp_prepare(&String::from_utf8_lossy(&out.stdout)) {
-            Ok(parsed) => parsed,
+        let parsed = match parse_yt_dlp_prepare(&String::from_utf8_lossy(&out.stdout)) {
+            Ok(p) => p,
             Err(e) => return json_error(StatusCode::BAD_GATEWAY, e),
         };
+        {
+            let mut sc = svc.stream_cache.lock().unwrap();
+            if sc.len() >= STREAM_CACHE_MAX {
+                if let Some(evict) = sc.keys().next().cloned() {
+                    sc.remove(&evict);
+                }
+            }
+            sc.insert(
+                cache_key.clone(),
+                CachedStream {
+                    title: parsed.0.clone(),
+                    vcodec: parsed.1.clone(),
+                    acodec: parsed.2.clone(),
+                    duration_secs: parsed.3,
+                    urls: parsed.4.clone(),
+                    cached_at: Instant::now(),
+                },
+            );
+        }
+        parsed
+    };
 
     let key = format!("{id}_{quality}_{start}");
     let session_dir = hls_root.join(&key);
@@ -1157,6 +1257,9 @@ async fn handle_prepare(
             }
             sleep(Duration::from_millis(50)).await;
             let err_msg = stderr_buf.lock().await.trim().to_string();
+            if err_msg.contains("403") || err_msg.contains("404") {
+                svc.stream_cache.lock().unwrap().remove(&cache_key);
+            }
             return json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 if err_msg.is_empty() {
@@ -1297,6 +1400,7 @@ async fn handle_cookies_save(
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Lỗi ghi cookies: {e}"));
     }
     *svc.cookies_state.lock().unwrap() = Some((path, "upload", lines));
+    svc.stream_cache.lock().unwrap().clear();
     let base64 = encode_base64(normalized.as_bytes());
     (
         StatusCode::OK,
@@ -1308,6 +1412,7 @@ async fn handle_cookies_save(
 async fn handle_cookies_clear(State(svc): State<Arc<YoutubeService>>) -> Response {
     let _ = tokio::fs::remove_file(cookies_file_path()).await;
     *svc.cookies_state.lock().unwrap() = None;
+    svc.stream_cache.lock().unwrap().clear();
     (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
 }
 
@@ -1501,5 +1606,16 @@ mod tests {
         assert!(validate_netscape_cookies("").is_err());
         assert!(validate_netscape_cookies("just random text without tabs").is_err());
         assert!(validate_netscape_cookies("# only comment\n").is_err());
+    }
+
+    #[test]
+    fn test_parse_env_cookies_value() {
+        let raw = "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t1900000000\tSID\tabc123\n";
+        let b64 = encode_base64(raw.as_bytes());
+        let quoted_b64 = format!("  \"{b64}\"  ");
+        assert_eq!(parse_env_cookies_value(&quoted_b64).map(|(_, l)| l), Some(1));
+        assert_eq!(parse_env_cookies_value(raw).map(|(_, l)| l), Some(1));
+        assert_eq!(parse_env_cookies_value("   "), None);
+        assert_eq!(parse_env_cookies_value("not-valid-b64-or-netscape"), None);
     }
 }
