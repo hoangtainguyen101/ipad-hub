@@ -7,10 +7,13 @@ RUN cargo build --release
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates curl ffmpeg chromium nodejs python3 \
-    && curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp \
-    && chmod +x /usr/local/bin/yt-dlp \
-    && yt-dlp --version \
+    ca-certificates curl ffmpeg chromium python3 python3-pip unzip \
+    && curl -fsSL https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip -o /tmp/deno.zip \
+    && unzip -q /tmp/deno.zip -d /usr/local/bin \
+    && rm -f /tmp/deno.zip \
+    && chmod +x /usr/local/bin/deno \
+    && pip3 install --no-cache-dir --break-system-packages "yt-dlp[default]" \
+    && deno --version && yt-dlp --version \
     && rm -rf /var/lib/apt/lists/*
 RUN useradd -m -u 1000 user
 COPY --from=builder /app/target/release/ipad-hub /usr/local/bin/ipad-hub

@@ -27,7 +27,7 @@ const HLS_POLL_INTERVAL: Duration = Duration::from_millis(200);
 pub struct YoutubeService {
     yt_dlp: Option<PathBuf>,
     ffmpeg: Option<PathBuf>,
-    cookies_state: StdMutex<Option<(PathBuf, &'static str)>>,
+    cookies_state: StdMutex<Option<(PathBuf, &'static str, usize)>>,
     http: reqwest::Client,
     thumb_cache: StdMutex<HashMap<String, Vec<u8>>>,
     prepare_lock: Mutex<()>,
@@ -123,8 +123,10 @@ impl YoutubeService {
             .and_then(|b64| decode_base64(&b64))
             .filter(|bytes| !bytes.is_empty())
             .and_then(|bytes| {
+                let text = String::from_utf8_lossy(&bytes);
+                let lines = validate_netscape_cookies(&text).unwrap_or(0);
                 let path = cookies_file_path();
-                std::fs::write(&path, bytes).ok().map(|()| (path, "env"))
+                std::fs::write(&path, &bytes).ok().map(|()| (path, "env", lines))
             });
 
         Self {
@@ -139,7 +141,7 @@ impl YoutubeService {
     }
 
     fn active_cookies_path(&self) -> Option<PathBuf> {
-        self.cookies_state.lock().unwrap().as_ref().map(|(p, _)| p.clone())
+        self.cookies_state.lock().unwrap().as_ref().map(|(p, _, _)| p.clone())
     }
 
     pub fn is_yt_dlp_available(&self) -> bool {
@@ -1018,20 +1020,35 @@ async fn handle_prepare(
     };
     if !out.status.success() {
         let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        println!(
+            "[YT] yt-dlp err (cookies={}): {}",
+            cookies_path.is_some(),
+            err_txt
+        );
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        let snippet: String = err_txt
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(180)
+            .collect();
         let err_lower = err_txt.to_ascii_lowercase();
         if err_lower.contains("sign in to confirm")
             || err_lower.contains("not a bot")
             || err_lower.contains("429")
             || err_lower.contains("bot")
         {
-            return json_error(
-                StatusCode::BAD_GATEWAY,
-                "YouTube đang chặn IP server cloud (bot-check). Hãy thêm YT_COOKIES_B64 trên Render hoặc xem qua PC ở nhà.",
-            );
+            let msg = if cookies_path.is_some() {
+                format!("YouTube từ chối cookies trên IP cloud (thử xuất lại từ tab ẩn danh rồi đóng tab, hoặc dùng qua PC): {snippet}")
+            } else {
+                "YouTube đang chặn IP server cloud (bot-check). Hãy nạp Cookies ở nút ⚙ Cookies hoặc xem qua PC ở nhà.".to_string()
+            };
+            return json_error(StatusCode::BAD_GATEWAY, msg);
         }
         return json_error(
             StatusCode::BAD_GATEWAY,
-            if err_txt.is_empty() { "Failed to resolve video streams".into() } else { err_txt },
+            if snippet.is_empty() { "Failed to resolve video streams".into() } else { snippet },
         );
     }
 
@@ -1252,16 +1269,16 @@ async fn handle_hls(
 }
 
 async fn handle_cookies_status(State(svc): State<Arc<YoutubeService>>) -> Response {
-    let source = svc
+    let (source, lines) = svc
         .cookies_state
         .lock()
         .unwrap()
         .as_ref()
-        .map(|(_, src)| *src)
-        .unwrap_or("none");
+        .map(|(_, src, lines)| (*src, *lines))
+        .unwrap_or(("none", 0));
     (
         StatusCode::OK,
-        Json(json!({ "configured": source != "none", "source": source })),
+        Json(json!({ "configured": source != "none", "source": source, "lines": lines })),
     )
         .into_response()
 }
@@ -1279,7 +1296,7 @@ async fn handle_cookies_save(
     if let Err(e) = tokio::fs::write(&path, normalized.as_bytes()).await {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Lỗi ghi cookies: {e}"));
     }
-    *svc.cookies_state.lock().unwrap() = Some((path, "upload"));
+    *svc.cookies_state.lock().unwrap() = Some((path, "upload", lines));
     let base64 = encode_base64(normalized.as_bytes());
     (
         StatusCode::OK,

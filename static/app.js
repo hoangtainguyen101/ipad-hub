@@ -393,7 +393,8 @@
         return;
       }
       if (data && data.configured) {
-        ck2Status.innerHTML = "Đã nạp Cookies (nguồn: " + (data.source === "env" ? "YT_COOKIES_B64" : "tải lên") + ")";
+        var extra = data.lines ? (", " + data.lines + " dòng") : "";
+        ck2Status.innerHTML = "Đã nạp Cookies (nguồn: " + (data.source === "env" ? "YT_COOKIES_B64" : "tải lên") + extra + ")";
       } else {
         ck2Status.innerHTML = "Chưa có Cookies YouTube. Hãy chọn file cookies.txt hoặc dán bên dưới.";
       }
