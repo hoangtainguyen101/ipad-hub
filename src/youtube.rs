@@ -55,6 +55,10 @@ struct CookiesSaveRequest {
 #[derive(Deserialize)]
 struct SearchQuery {
     q: Option<String>,
+    sort: Option<String>,
+    dur: Option<String>,
+    when: Option<String>,
+    token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -70,12 +74,32 @@ struct SearchItem {
     channel: String,
     duration: String,
     duration_secs: Option<u64>,
+    views: String,
+    published: String,
     thumb: String,
 }
 
 #[derive(Serialize)]
 struct SearchResponse {
     items: Vec<SearchItem>,
+    next_token: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SuggestResponse {
+    suggestions: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct VideoInfoResponse {
+    id: String,
+    title: String,
+    views: String,
+    date: String,
+    channel: String,
+    subs: String,
+    description: String,
+    related: Vec<SearchItem>,
 }
 
 #[derive(Serialize)]
@@ -208,6 +232,8 @@ impl YoutubeService {
 pub fn router(service: Arc<YoutubeService>) -> Router {
     Router::new()
         .route("/api/yt/search", get(handle_search))
+        .route("/api/yt/suggest", get(handle_suggest))
+        .route("/api/yt/info/:id", get(handle_info))
         .route("/api/yt/thumb/:id", get(handle_thumb))
         .route("/api/yt/sponsors/:id", get(handle_sponsors))
         .route("/api/yt/prepare/:id", post(handle_prepare))
@@ -516,7 +542,138 @@ fn extract_balanced_json_object(s: &str) -> Option<&str> {
     None
 }
 
-fn extract_yt_initial_data_items(html: &str) -> Result<Vec<SearchItem>, String> {
+const YT_WEB_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+fn build_search_sp(sort: Option<&str>, dur: Option<&str>, when: Option<&str>) -> Option<String> {
+    let sort_code: Option<u8> = match sort.unwrap_or("relevance") {
+        "date" => Some(2),
+        "views" => Some(3),
+        _ => None,
+    };
+    let when_code: Option<u8> = match when.unwrap_or("any") {
+        "today" => Some(2),
+        "week" => Some(3),
+        "month" => Some(4),
+        _ => None,
+    };
+    let dur_code: Option<u8> = match dur.unwrap_or("any") {
+        "short" => Some(1),
+        "long" => Some(2),
+        "medium" => Some(3),
+        _ => None,
+    };
+    if sort_code.is_none() && when_code.is_none() && dur_code.is_none() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    if let Some(sc) = sort_code {
+        bytes.push(0x08);
+        bytes.push(sc);
+    }
+    if when_code.is_some() || dur_code.is_some() {
+        let mut sub = Vec::new();
+        if let Some(wc) = when_code {
+            sub.push(0x08);
+            sub.push(wc);
+        }
+        sub.push(0x10);
+        sub.push(0x01);
+        if let Some(dc) = dur_code {
+            sub.push(0x18);
+            sub.push(dc);
+        }
+        bytes.push(0x12);
+        bytes.push(sub.len() as u8);
+        bytes.extend_from_slice(&sub);
+    }
+    Some(encode_base64(&bytes))
+}
+
+fn text_from_runs_or_simple(v: &Value) -> String {
+    if let Some(s) = v.get("simpleText").and_then(Value::as_str) {
+        return s.trim().to_string();
+    }
+    if let Some(runs) = v.get("runs").and_then(Value::as_array) {
+        let joined: String = runs
+            .iter()
+            .filter_map(|r| r.get("text").and_then(Value::as_str))
+            .collect();
+        return joined.trim().to_string();
+    }
+    String::new()
+}
+
+fn parse_video_renderer(vr: &Value) -> Option<SearchItem> {
+    let id = vr.get("videoId").and_then(Value::as_str)?;
+    if !validate_video_id(id) {
+        return None;
+    }
+    let title = vr
+        .get("title")
+        .map(text_from_runs_or_simple)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Untitled".to_string());
+    let channel = vr
+        .get("ownerText")
+        .or_else(|| vr.get("shortBylineText"))
+        .or_else(|| vr.get("longBylineText"))
+        .map(text_from_runs_or_simple)
+        .unwrap_or_default();
+    let duration = vr
+        .get("lengthText")
+        .map(text_from_runs_or_simple)
+        .unwrap_or_default();
+    let duration_secs = parse_duration_str(&duration);
+    let views = vr
+        .get("shortViewCountText")
+        .or_else(|| vr.get("viewCountText"))
+        .map(text_from_runs_or_simple)
+        .unwrap_or_default();
+    let published = vr
+        .get("publishedTimeText")
+        .map(text_from_runs_or_simple)
+        .unwrap_or_default();
+    Some(SearchItem {
+        id: id.to_string(),
+        title,
+        channel,
+        duration,
+        duration_secs,
+        views,
+        published,
+        thumb: format!("/api/yt/thumb/{id}"),
+    })
+}
+
+fn extract_search_sections(sections: &[Value], max_items: usize) -> (Vec<SearchItem>, Option<String>) {
+    let mut items = Vec::new();
+    let mut next_token = None;
+    for section in sections {
+        if let Some(tok) = section
+            .pointer("/continuationItemRenderer/continuationEndpoint/continuationCommand/token")
+            .and_then(Value::as_str)
+        {
+            if next_token.is_none() && !tok.is_empty() {
+                next_token = Some(tok.to_string());
+            }
+        }
+        if let Some(contents) = section
+            .pointer("/itemSectionRenderer/contents")
+            .and_then(Value::as_array)
+        {
+            for entry in contents {
+                if items.len() < max_items {
+                    if let Some(item) = entry.get("videoRenderer").and_then(parse_video_renderer) {
+                        items.push(item);
+                    }
+                }
+            }
+        }
+    }
+    (items, next_token)
+}
+
+fn parse_yt_initial_data_json(html: &str) -> Result<Value, String> {
     let marker = html
         .find("var ytInitialData = ")
         .map(|i| i + "var ytInitialData = ".len())
@@ -524,83 +681,60 @@ fn extract_yt_initial_data_items(html: &str) -> Result<Vec<SearchItem>, String> 
         .ok_or_else(|| "ytInitialData not found in YouTube HTML".to_string())?;
     let json_str = extract_balanced_json_object(&html[marker..])
         .ok_or_else(|| "Incomplete ytInitialData JSON".to_string())?;
-    let root: Value = serde_json::from_str(json_str)
-        .map_err(|e| format!("Invalid ytInitialData JSON: {e}"))?;
+    serde_json::from_str(json_str).map_err(|e| format!("Invalid ytInitialData JSON: {e}"))
+}
 
-    let mut items = Vec::new();
+fn extract_yt_initial_data_search(html: &str) -> Result<(Vec<SearchItem>, Option<String>), String> {
+    let root = parse_yt_initial_data_json(html)?;
     let Some(sections) = root
         .pointer("/contents/twoColumnSearchResultsRenderer/primaryContents/sectionListRenderer/contents")
         .and_then(Value::as_array)
     else {
-        return Ok(items);
+        return Ok((Vec::new(), None));
     };
+    Ok(extract_search_sections(sections, 24))
+}
 
-    'outer: for section in sections {
-        let Some(contents) = section
-            .pointer("/itemSectionRenderer/contents")
+fn extract_continuation_search(root: &Value) -> (Vec<SearchItem>, Option<String>) {
+    let mut items = Vec::new();
+    let mut next_token = None;
+    let Some(cmds) = root
+        .get("onResponseReceivedCommands")
+        .and_then(Value::as_array)
+    else {
+        return (items, next_token);
+    };
+    for cmd in cmds {
+        if let Some(cont_items) = cmd
+            .pointer("/appendContinuationItemsAction/continuationItems")
             .and_then(Value::as_array)
-        else {
-            continue;
-        };
-        for entry in contents {
-            let Some(vr) = entry.get("videoRenderer") else {
-                continue;
-            };
-            let Some(id) = vr.get("videoId").and_then(Value::as_str) else {
-                continue;
-            };
-            if !validate_video_id(id) {
-                continue;
-            }
-            let title = vr
-                .pointer("/title/runs/0/text")
-                .or_else(|| vr.pointer("/title/simpleText"))
-                .and_then(Value::as_str)
-                .unwrap_or("Untitled")
-                .to_string();
-            let channel = vr
-                .pointer("/ownerText/runs/0/text")
-                .or_else(|| vr.pointer("/longBylineText/runs/0/text"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let duration = vr
-                .pointer("/lengthText/simpleText")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            let duration_secs = parse_duration_str(&duration);
-            items.push(SearchItem {
-                id: id.to_string(),
-                title,
-                channel,
-                duration,
-                duration_secs,
-                thumb: format!("/api/yt/thumb/{id}"),
-            });
-            if items.len() >= 12 {
-                break 'outer;
+        {
+            let (mut batch, tok) = extract_search_sections(cont_items, 24usize.saturating_sub(items.len()));
+            items.append(&mut batch);
+            if next_token.is_none() {
+                next_token = tok;
             }
         }
     }
-    Ok(items)
+    (items, next_token)
 }
 
 async fn search_youtube_web(
     http: &reqwest::Client,
     query: &str,
-) -> Result<Vec<SearchItem>, String> {
-    let url = format!(
+    sp: Option<&str>,
+) -> Result<(Vec<SearchItem>, Option<String>), String> {
+    let mut url = format!(
         "https://www.youtube.com/results?search_query={}&hl=vi&gl=VN",
         percent_encode(query)
     );
+    if let Some(sp_val) = sp {
+        url.push_str("&sp=");
+        url.push_str(&percent_encode(sp_val));
+    }
     let resp = http
         .get(&url)
-        .header(
-            header::USER_AGENT,
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        )
+        .header(header::USER_AGENT, YT_WEB_UA)
         .header(header::ACCEPT_LANGUAGE, "vi-VN,vi;q=0.9")
         .timeout(Duration::from_secs(10))
         .send()
@@ -613,7 +747,237 @@ async fn search_youtube_web(
         .text()
         .await
         .map_err(|e| format!("YouTube web search read failed: {e}"))?;
-    extract_yt_initial_data_items(&html)
+    extract_yt_initial_data_search(&html)
+}
+
+async fn search_youtube_continuation(
+    http: &reqwest::Client,
+    token: &str,
+) -> Result<(Vec<SearchItem>, Option<String>), String> {
+    let payload = json!({
+        "context": {
+            "client": {
+                "clientName": "WEB",
+                "clientVersion": "2.20250101.00.00",
+                "hl": "vi",
+                "gl": "VN"
+            }
+        },
+        "continuation": token
+    });
+    let resp = http
+        .post("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
+        .header(header::USER_AGENT, YT_WEB_UA)
+        .header(header::ACCEPT_LANGUAGE, "vi-VN,vi;q=0.9")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(payload.to_string())
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|e| format!("YouTube continuation request failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("YouTube continuation HTTP {}", resp.status()));
+    }
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("YouTube continuation read failed: {e}"))?;
+    let root: Value = serde_json::from_str(&body)
+        .map_err(|e| format!("Invalid continuation JSON: {e}"))?;
+    Ok(extract_continuation_search(&root))
+}
+
+fn parse_suggest_json(body: &str) -> Vec<String> {
+    let Ok(Value::Array(root)) = serde_json::from_str::<Value>(body) else {
+        return Vec::new();
+    };
+    let Some(arr) = root.get(1).and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|v| v.as_str().map(str::trim))
+        .filter(|s| !s.is_empty())
+        .take(8)
+        .map(str::to_string)
+        .collect()
+}
+
+fn parse_lockup_item(lv: &Value) -> Option<SearchItem> {
+    let id = lv.get("contentId").and_then(Value::as_str)?;
+    if !validate_video_id(id) {
+        return None;
+    }
+    let meta = lv.pointer("/metadata/lockupMetadataViewModel")?;
+    let title = meta
+        .pointer("/title/content")
+        .and_then(Value::as_str)
+        .unwrap_or("Untitled")
+        .trim()
+        .to_string();
+    let rows = meta
+        .pointer("/metadata/contentMetadataViewModel/metadataRows")
+        .and_then(Value::as_array);
+    let channel = rows
+        .and_then(|r| r.first())
+        .and_then(|r| r.pointer("/metadataParts/0/text/content"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let row1_parts = rows
+        .and_then(|r| r.get(1))
+        .and_then(|r| r.get("metadataParts"))
+        .and_then(Value::as_array);
+    let views = row1_parts
+        .and_then(|p| p.first())
+        .and_then(|p| p.pointer("/text/content"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let published = row1_parts
+        .and_then(|p| p.get(1))
+        .and_then(|p| p.pointer("/text/content"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let duration = lv
+        .pointer("/contentImage/thumbnailViewModel/overlays")
+        .and_then(Value::as_array)
+        .and_then(|overlays| {
+            overlays.iter().find_map(|ov| {
+                ov.pointer("/thumbnailOverlayBadgeViewModel/thumbnailBadges/0/thumbnailBadgeViewModel/text")
+                    .and_then(Value::as_str)
+            })
+        })
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let duration_secs = parse_duration_str(&duration);
+    Some(SearchItem {
+        id: id.to_string(),
+        title,
+        channel,
+        duration,
+        duration_secs,
+        views,
+        published,
+        thumb: format!("/api/yt/thumb/{id}"),
+    })
+}
+
+fn extract_watch_info_and_related(html: &str, id: &str) -> Result<VideoInfoResponse, String> {
+    let root = parse_yt_initial_data_json(html)?;
+    let mut title = String::new();
+    let mut views = String::new();
+    let mut date = String::new();
+    let mut channel = String::new();
+    let mut subs = String::new();
+    let mut description = String::new();
+
+    if let Some(prim) = root
+        .pointer("/contents/twoColumnWatchNextResults/results/results/contents")
+        .and_then(Value::as_array)
+    {
+        for block in prim {
+            if let Some(p1) = block.get("videoPrimaryInfoRenderer") {
+                if let Some(t) = p1.get("title").map(text_from_runs_or_simple).filter(|s| !s.is_empty()) {
+                    title = t;
+                }
+                if let Some(vc) = p1.pointer("/viewCount/videoViewCountRenderer") {
+                    let v = vc
+                        .get("viewCount")
+                        .or_else(|| vc.get("shortViewCount"))
+                        .map(text_from_runs_or_simple)
+                        .unwrap_or_default();
+                    if !v.is_empty() {
+                        views = v;
+                    }
+                }
+                if let Some(d) = p1.get("dateText").map(text_from_runs_or_simple).filter(|s| !s.is_empty()) {
+                    date = d;
+                }
+            }
+            if let Some(p2) = block.get("videoSecondaryInfoRenderer") {
+                if let Some(owner) = p2.pointer("/owner/videoOwnerRenderer") {
+                    let ch = owner
+                        .get("title")
+                        .map(text_from_runs_or_simple)
+                        .unwrap_or_default();
+                    if !ch.is_empty() {
+                        channel = ch;
+                    }
+                    let sb = owner
+                        .get("subscriberCountText")
+                        .map(text_from_runs_or_simple)
+                        .unwrap_or_default();
+                    if !sb.is_empty() {
+                        subs = sb;
+                    }
+                }
+                let desc_raw = p2
+                    .pointer("/attributedDescription/content")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        p2.get("description")
+                            .map(text_from_runs_or_simple)
+                            .unwrap_or_default()
+                    });
+                if !desc_raw.is_empty() {
+                    description = desc_raw.chars().take(4000).collect();
+                }
+            }
+        }
+    }
+
+    let mut related = Vec::new();
+    if let Some(rel_list) = root
+        .pointer("/contents/twoColumnWatchNextResults/secondaryResults/secondaryResults/results")
+        .and_then(Value::as_array)
+    {
+        'rel: for entry in rel_list {
+            if let Some(item) = entry
+                .get("lockupViewModel")
+                .and_then(parse_lockup_item)
+                .or_else(|| entry.get("compactVideoRenderer").and_then(parse_video_renderer))
+            {
+                related.push(item);
+                if related.len() >= 20 {
+                    break 'rel;
+                }
+            }
+            if let Some(inner) = entry
+                .pointer("/itemSectionRenderer/contents")
+                .and_then(Value::as_array)
+            {
+                for sub in inner {
+                    if let Some(item) = sub
+                        .get("lockupViewModel")
+                        .and_then(parse_lockup_item)
+                        .or_else(|| sub.get("compactVideoRenderer").and_then(parse_video_renderer))
+                    {
+                        related.push(item);
+                        if related.len() >= 20 {
+                            break 'rel;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(VideoInfoResponse {
+        id: id.to_string(),
+        title,
+        views,
+        date,
+        channel,
+        subs,
+        description,
+        related,
+    })
 }
 
 fn yt_dlp_command(yt_dlp: &StdPath, cookies_path: Option<&StdPath>) -> Command {
@@ -646,6 +1010,8 @@ fn fallback_search_item(id: &str) -> SearchItem {
         channel: String::new(),
         duration: String::new(),
         duration_secs: None,
+        views: String::new(),
+        published: String::new(),
         thumb: format!("/api/yt/thumb/{id}"),
     }
 }
@@ -685,6 +1051,8 @@ fn parse_yt_dlp_search_items(stdout: &[u8]) -> Result<Vec<SearchItem>, String> {
             channel,
             duration: format_duration(duration_secs),
             duration_secs,
+            views: String::new(),
+            published: String::new(),
             thumb: format!("/api/yt/thumb/{id}"),
         });
     }
@@ -695,6 +1063,15 @@ async fn handle_search(
     State(svc): State<Arc<YoutubeService>>,
     Query(query): Query<SearchQuery>,
 ) -> Response {
+    if let Some(tok) = query.token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        return match search_youtube_continuation(&svc.http, tok).await {
+            Ok((items, next_token)) => {
+                (StatusCode::OK, Json(SearchResponse { items, next_token })).into_response()
+            }
+            Err(e) => json_error(StatusCode::BAD_GATEWAY, e),
+        };
+    }
+
     let q = query.q.unwrap_or_default();
     let q = q.trim();
     if q.is_empty() {
@@ -717,7 +1094,14 @@ async fn handle_search(
                 if out.status.success() {
                     if let Ok(items) = parse_yt_dlp_search_items(&out.stdout) {
                         if !items.is_empty() {
-                            return (StatusCode::OK, Json(SearchResponse { items })).into_response();
+                            return (
+                                StatusCode::OK,
+                                Json(SearchResponse {
+                                    items,
+                                    next_token: None,
+                                }),
+                            )
+                                .into_response();
                         }
                     }
                 }
@@ -727,14 +1111,20 @@ async fn handle_search(
             StatusCode::OK,
             Json(SearchResponse {
                 items: vec![fallback_search_item(&id)],
+                next_token: None,
             }),
         )
             .into_response();
     }
 
-    if let Ok(items) = search_youtube_web(&svc.http, q).await {
+    let sp = build_search_sp(
+        query.sort.as_deref(),
+        query.dur.as_deref(),
+        query.when.as_deref(),
+    );
+    if let Ok((items, next_token)) = search_youtube_web(&svc.http, q, sp.as_deref()).await {
         if !items.is_empty() {
-            return (StatusCode::OK, Json(SearchResponse { items })).into_response();
+            return (StatusCode::OK, Json(SearchResponse { items, next_token })).into_response();
         }
     }
 
@@ -747,7 +1137,7 @@ async fn handle_search(
         "--flat-playlist",
         "--no-warnings",
         "--default-search",
-        "ytsearch12",
+        "ytsearch20",
         "--",
         q,
     ]);
@@ -765,8 +1155,81 @@ async fn handle_search(
     }
 
     match parse_yt_dlp_search_items(&out.stdout) {
-        Ok(items) => (StatusCode::OK, Json(SearchResponse { items })).into_response(),
+        Ok(items) => (
+            StatusCode::OK,
+            Json(SearchResponse {
+                items,
+                next_token: None,
+            }),
+        )
+            .into_response(),
         Err(msg) => json_error(StatusCode::BAD_GATEWAY, msg),
+    }
+}
+
+async fn handle_suggest(
+    State(svc): State<Arc<YoutubeService>>,
+    Query(query): Query<SearchQuery>,
+) -> Response {
+    let q = query.q.unwrap_or_default();
+    let q = q.trim();
+    if q.is_empty() {
+        return (StatusCode::OK, Json(SuggestResponse { suggestions: Vec::new() })).into_response();
+    }
+    let url = format!(
+        "https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&hl=vi&gl=VN&q={}",
+        percent_encode(q)
+    );
+    let suggestions = match svc
+        .http
+        .get(&url)
+        .header(header::USER_AGENT, YT_WEB_UA)
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => match resp.text().await {
+            Ok(body) => parse_suggest_json(&body),
+            Err(_) => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
+    (StatusCode::OK, Json(SuggestResponse { suggestions })).into_response()
+}
+
+async fn handle_info(
+    State(svc): State<Arc<YoutubeService>>,
+    Path(id): Path<String>,
+) -> Response {
+    if !validate_video_id(&id) {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid video ID");
+    }
+    let url = format!("https://www.youtube.com/watch?v={id}&hl=vi&gl=VN");
+    let resp = match svc
+        .http
+        .get(&url)
+        .header(header::USER_AGENT, YT_WEB_UA)
+        .header(header::ACCEPT_LANGUAGE, "vi-VN,vi;q=0.9")
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return json_error(StatusCode::BAD_GATEWAY, format!("YouTube info failed: {e}")),
+    };
+    if !resp.status().is_success() {
+        return json_error(
+            StatusCode::BAD_GATEWAY,
+            format!("YouTube info HTTP {}", resp.status()),
+        );
+    }
+    let html = match resp.text().await {
+        Ok(h) => h,
+        Err(e) => return json_error(StatusCode::BAD_GATEWAY, format!("Read error: {e}")),
+    };
+    match extract_watch_info_and_related(&html, &id) {
+        Ok(info) => (StatusCode::OK, Json(info)).into_response(),
+        Err(e) => json_error(StatusCode::BAD_GATEWAY, e),
     }
 }
 
@@ -1578,21 +2041,71 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_yt_initial_data_items() {
-        let html = r#"<!doctype html><html><head></head><body><script>var ytInitialData = {"contents":{"twoColumnSearchResultsRenderer":{"primaryContents":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[{"videoRenderer":{"videoId":"dQw4w9WgXcQ","title":{"runs":[{"text":"Test };</script> Video"}]},"ownerText":{"runs":[{"text":"RickChannel"}]},"lengthText":{"simpleText":"3:45"}}},{"videoRenderer":{"videoId":"a_B-1234567","title":{"simpleText":"Live Stream"},"longBylineText":{"runs":[{"text":"LiveChan"}]}}},{"videoRenderer":{"videoId":"bad","title":{"simpleText":"Skip Me"}}}]}}]}}}}};</script></body></html>"#;
-        let items = extract_yt_initial_data_items(html).unwrap();
+    fn test_extract_yt_initial_data_search() {
+        let html = r#"<!doctype html><html><head></head><body><script>var ytInitialData = {"contents":{"twoColumnSearchResultsRenderer":{"primaryContents":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[{"videoRenderer":{"videoId":"dQw4w9WgXcQ","title":{"runs":[{"text":"Test };</script> Video"}]},"ownerText":{"runs":[{"text":"RickChannel"}]},"lengthText":{"simpleText":"3:45"},"shortViewCountText":{"simpleText":"1,5 Tr lượt xem"},"publishedTimeText":{"simpleText":"2 năm trước"}}},{"videoRenderer":{"videoId":"a_B-1234567","title":{"simpleText":"Live Stream"},"longBylineText":{"runs":[{"text":"LiveChan"}]}}},{"videoRenderer":{"videoId":"bad","title":{"simpleText":"Skip Me"}}}]}},{"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"CONT_TOK_1"}}}}]}}}}};</script></body></html>"#;
+        let (items, tok) = extract_yt_initial_data_search(html).unwrap();
+        assert_eq!(tok.as_deref(), Some("CONT_TOK_1"));
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].id, "dQw4w9WgXcQ");
         assert_eq!(items[0].title, "Test };</script> Video");
         assert_eq!(items[0].channel, "RickChannel");
         assert_eq!(items[0].duration, "3:45");
         assert_eq!(items[0].duration_secs, Some(225));
+        assert_eq!(items[0].views, "1,5 Tr lượt xem");
+        assert_eq!(items[0].published, "2 năm trước");
         assert_eq!(items[0].thumb, "/api/yt/thumb/dQw4w9WgXcQ");
         assert_eq!(items[1].id, "a_B-1234567");
         assert_eq!(items[1].title, "Live Stream");
         assert_eq!(items[1].channel, "LiveChan");
         assert_eq!(items[1].duration, "");
         assert_eq!(items[1].duration_secs, None);
+    }
+
+    #[test]
+    fn test_build_search_sp_and_suggest_and_continuation() {
+        assert_eq!(build_search_sp(None, None, None), None);
+        assert_eq!(build_search_sp(Some("relevance"), Some("any"), Some("any")), None);
+        assert!(build_search_sp(Some("date"), None, None).is_some());
+        assert!(build_search_sp(Some("views"), Some("long"), Some("week")).is_some());
+
+        let sugg = parse_suggest_json(r#"["conan",["conan","conan movie","conan 1097","  "]]"#);
+        assert_eq!(sugg, vec!["conan", "conan movie", "conan 1097"]);
+        assert!(parse_suggest_json("bad").is_empty());
+
+        let cont = serde_json::json!({
+            "onResponseReceivedCommands": [{
+                "appendContinuationItemsAction": {
+                    "continuationItems": [
+                        {"itemSectionRenderer": {"contents": [
+                            {"videoRenderer": {"videoId": "qTCOMOFCKgM", "title": {"simpleText": "Next Vid"}, "lengthText": {"simpleText": "12:00"}}}
+                        ]}},
+                        {"continuationItemRenderer": {"continuationEndpoint": {"continuationCommand": {"token": "CONT_TOK_2"}}}}
+                    ]
+                }
+            }]
+        });
+        let (items, next) = extract_continuation_search(&cont);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "qTCOMOFCKgM");
+        assert_eq!(next.as_deref(), Some("CONT_TOK_2"));
+    }
+
+    #[test]
+    fn test_extract_watch_info_and_related() {
+        let html = r#"<script>var ytInitialData = {"contents":{"twoColumnWatchNextResults":{"results":{"results":{"contents":[{"videoPrimaryInfoRenderer":{"title":{"runs":[{"text":"Clip Test"}]},"viewCount":{"videoViewCountRenderer":{"viewCount":{"simpleText":"1.000 lượt xem"}}},"dateText":{"simpleText":"1 thg 1, 2026"}}},{"videoSecondaryInfoRenderer":{"owner":{"videoOwnerRenderer":{"title":{"runs":[{"text":"TestChan"}]},"subscriberCountText":{"simpleText":"10 N người đăng ký"}}},"attributedDescription":{"content":"Hello\nWorld"}}}]}},"secondaryResults":{"secondaryResults":{"results":[{"itemSectionRenderer":{"contents":[{"lockupViewModel":{"contentId":"siVuilRpmPc","contentImage":{"thumbnailViewModel":{"overlays":[{"thumbnailOverlayBadgeViewModel":{"thumbnailBadges":[{"thumbnailBadgeViewModel":{"text":"4:20"}}]}}]}},"metadata":{"lockupMetadataViewModel":{"title":{"content":"Related Lockup"},"metadata":{"contentMetadataViewModel":{"metadataRows":[{"metadataParts":[{"text":{"content":"Chill Chan"}}]},{"metadataParts":[{"text":{"content":"5 N"}},{"text":{"content":"2 giờ trước"}}]}]}}}}}},{"compactVideoRenderer":{"videoId":"a_B-1234567","title":{"simpleText":"Related Compact"},"shortBylineText":{"runs":[{"text":"Compact Chan"}]},"lengthText":{"simpleText":"2:10"}}}]}}]}}}}};</script>"#;
+        let info = extract_watch_info_and_related(html, "KIvToUOc2Tc").unwrap();
+        assert_eq!(info.title, "Clip Test");
+        assert_eq!(info.views, "1.000 lượt xem");
+        assert_eq!(info.date, "1 thg 1, 2026");
+        assert_eq!(info.channel, "TestChan");
+        assert_eq!(info.subs, "10 N người đăng ký");
+        assert_eq!(info.description, "Hello\nWorld");
+        assert_eq!(info.related.len(), 2);
+        assert_eq!(info.related[0].id, "siVuilRpmPc");
+        assert_eq!(info.related[0].duration, "4:20");
+        assert_eq!(info.related[0].views, "5 N");
+        assert_eq!(info.related[0].published, "2 giờ trước");
+        assert_eq!(info.related[1].id, "a_B-1234567");
     }
 
     #[test]

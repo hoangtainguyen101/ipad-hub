@@ -22,8 +22,14 @@
   var sponsorVideoId = "";
   var sponsorSegments = [];
   var lastSkippedKey = "";
-  var ytTab = "search";
+  var ytTab = "feed";
+  var feedLoaded = false;
   var lastSearchItems = [];
+  var relatedItems = [];
+  var nextSearchToken = "";
+  var currentSearchQuery = "";
+  var suggestTimer = null;
+  var infoReqSeq = 0;
   var ytQueue = [];
 
   var readerHistory = [];
@@ -85,8 +91,20 @@
   var ytFavBtn = document.getElementById("yt-fav-btn");
   var ytAutoBtn = document.getElementById("yt-auto-btn");
   var ytTabQueueBtn = document.getElementById("yt-tab-queue");
+  var ytSuggestBox = document.getElementById("yt-suggest-box");
+  var ytFilterBar = document.getElementById("yt-filter-bar");
+  var ytSortSel = document.getElementById("yt-sort");
+  var ytDurSel = document.getElementById("yt-dur");
+  var ytWhenSel = document.getElementById("yt-when");
+  var ytInfoBox = document.getElementById("yt-info-box");
+  var ytChannelBtn = document.getElementById("yt-channel-btn");
+  var ytInfoStats = document.getElementById("yt-info-stats");
+  var ytDescBtn = document.getElementById("yt-desc-btn");
+  var ytDescEl = document.getElementById("yt-desc");
   var ytChipsBox = document.getElementById("yt-chips");
   var ytResults = document.getElementById("yt-results");
+  var ytMoreWrap = document.getElementById("yt-more-wrap");
+  var ytMoreBtn = document.getElementById("yt-more-btn");
 
   var rdUrlInput = document.getElementById("rd-url");
   var rdThemeBtn = document.getElementById("rd-theme-btn");
@@ -381,6 +399,8 @@
       initNotesView();
     } else if (name === "cookies") {
       loadCookiesStatus();
+    } else if (name === "youtube" && !feedLoaded) {
+      loadHomeFeed();
     }
   }
 
@@ -551,6 +571,89 @@
       if (sponsorVideoId !== id) {
         fetchSponsors(id);
       }
+      fetchVideoInfo(id);
+    });
+  }
+
+  function fetchVideoInfo(id) {
+    infoReqSeq += 1;
+    var myInfoSeq = infoReqSeq;
+    ytInfoBox.style.display = "none";
+    ytDescEl.style.display = "none";
+    ytDescBtn.innerHTML = "Xem mô tả";
+    xhrJson("GET", "/api/yt/info/" + encodeURIComponent(id), null, 12000, function (err, data) {
+      if (myInfoSeq !== infoReqSeq || currentYtId !== id || err || !data) {
+        return;
+      }
+      if (data.title && currentYtItem) {
+        currentYtTitle = data.title;
+        currentYtItem.title = data.title;
+        clearNode(ytNowTitle);
+        ytNowTitle.appendChild(document.createTextNode(data.title));
+      }
+      if (data.channel && currentYtItem) {
+        currentYtItem.channel = data.channel;
+      }
+      if (data.related && data.related.length > 0) {
+        relatedItems = data.related;
+        if (ytTab === "feed") {
+          renderYtTab();
+        }
+      }
+      var chanLabel = data.channel || "Kênh";
+      if (data.subs) { chanLabel += " (" + data.subs + ")"; }
+      clearNode(ytChannelBtn);
+      ytChannelBtn.appendChild(document.createTextNode(chanLabel));
+      ytChannelBtn.setAttribute("data-channel", data.channel || "");
+
+      var statsParts = [];
+      if (data.views) { statsParts.push(data.views); }
+      if (data.date) { statsParts.push(data.date); }
+      clearNode(ytInfoStats);
+      ytInfoStats.appendChild(document.createTextNode(statsParts.join(" \u00b7 ")));
+
+      clearNode(ytDescEl);
+      if (data.description) {
+        ytDescEl.appendChild(document.createTextNode(data.description));
+        ytDescBtn.style.display = "inline-block";
+      } else {
+        ytDescBtn.style.display = "none";
+      }
+      ytInfoBox.style.display = "block";
+    });
+  }
+
+  function loadHomeFeed() {
+    feedLoaded = true;
+    var hist = lsGet("hub_yt_hist", []);
+    if (hist.length > 0 && hist[0].id) {
+      ytStatus.innerHTML = "Đang tải video đề xuất cho bạn...";
+      xhrJson("GET", "/api/yt/info/" + encodeURIComponent(hist[0].id), null, 15000, function (err, data) {
+        if (!err && data && data.related && data.related.length > 0) {
+          relatedItems = data.related;
+          ytTab = "feed";
+          renderYtTab();
+          ytStatus.innerHTML = "Đề xuất theo lịch sử xem (" + relatedItems.length + " video).";
+        } else {
+          fetchTrendingFeed();
+        }
+      });
+    } else {
+      fetchTrendingFeed();
+    }
+  }
+
+  function fetchTrendingFeed() {
+    ytStatus.innerHTML = "Đang tải video thịnh hành...";
+    xhrJson("GET", "/api/yt/search?q=" + encodeURIComponent("Thịnh hành Việt Nam"), null, 20000, function (err, data) {
+      if (err) {
+        ytStatus.innerHTML = "Lỗi tải đề xuất: " + err;
+        return;
+      }
+      relatedItems = (data && data.items) ? data.items : [];
+      ytTab = "feed";
+      renderYtTab();
+      ytStatus.innerHTML = "Video thịnh hành (" + relatedItems.length + " video).";
     });
   }
 
@@ -586,7 +689,8 @@
     clearNode(ytResults);
     if (!items || !items.length) {
       var emptyMsg = "Không có video nào.";
-      if (mode === "search") { emptyMsg = "Không tìm thấy video phù hợp."; }
+      if (mode === "feed") { emptyMsg = "Chọn video bất kỳ để xem đề xuất liên quan."; }
+      else if (mode === "search") { emptyMsg = "Không tìm thấy video phù hợp."; }
       else if (mode === "queue") { emptyMsg = "Hàng đợi trống. Bấm '+ Đợi' ở kết quả tìm kiếm."; }
       else if (mode === "favorites") { emptyMsg = "Chưa có video yêu thích."; }
       else if (mode === "history") { emptyMsg = "Chưa có lịch sử xem."; }
@@ -627,7 +731,15 @@
         info.appendChild(createEl("div", "yt-card-title", item.title || item.id));
 
         var foot = createEl("div", "yt-card-foot");
-        foot.appendChild(createEl("div", "yt-card-channel", item.channel || ""));
+        var chanEl = createEl("div", "yt-card-channel", item.channel || "");
+        if (item.channel) {
+          chanEl.onclick = function (e) {
+            if (e && e.stopPropagation) { e.stopPropagation(); }
+            ytQuery.value = item.channel;
+            searchYoutube();
+          };
+        }
+        foot.appendChild(chanEl);
         var actCell = createEl("div", "yt-card-act");
         var actBtn = createEl("button", "btn btn-small", mode === "queue" ? "Xóa" : (mode === "favorites" ? "Bỏ" : "+ Đợi"));
         actBtn.type = "button";
@@ -653,6 +765,12 @@
         actCell.appendChild(actBtn);
         foot.appendChild(actCell);
         info.appendChild(foot);
+        var subParts = [];
+        if (item.views) { subParts.push(item.views); }
+        if (item.published) { subParts.push(item.published); }
+        if (subParts.length > 0) {
+          info.appendChild(createEl("div", "yt-card-sub", subParts.join(" \u00b7 ")));
+        }
         card.appendChild(thumbWrap);
         card.appendChild(info);
         card.onclick = function () {
@@ -675,8 +793,12 @@
       var t = tabBtns[i].getAttribute("data-tab");
       tabBtns[i].className = t === ytTab ? "btn yt-tab-btn active" : "btn yt-tab-btn";
     }
-    ytChipsBox.style.display = ytTab === "search" ? "block" : "none";
-    if (ytTab === "search") {
+    ytChipsBox.style.display = (ytTab === "search" || ytTab === "feed") ? "block" : "none";
+    ytFilterBar.style.display = ytTab === "search" ? "block" : "none";
+    ytMoreWrap.style.display = (ytTab === "search" && nextSearchToken) ? "block" : "none";
+    if (ytTab === "feed") {
+      renderYtCards(relatedItems, "feed");
+    } else if (ytTab === "search") {
       renderYtCards(lastSearchItems, "search");
     } else if (ytTab === "queue") {
       renderYtCards(ytQueue, "queue");
@@ -687,22 +809,122 @@
     }
   }
 
+  function saveRecentSearch(q) {
+    if (!q || q.indexOf("http") === 0) { return; }
+    var arr = lsGet("hub_yt_searches", []);
+    var out = [q];
+    var i;
+    for (i = 0; i < arr.length; i += 1) {
+      if (arr[i] !== q && out.length < 10) {
+        out.push(arr[i]);
+      }
+    }
+    lsSet("hub_yt_searches", out);
+  }
+
+  function hideSuggestions() {
+    ytSuggestBox.style.display = "none";
+  }
+
+  function renderSuggestions(list, isRecent) {
+    clearNode(ytSuggestBox);
+    if (!list || !list.length) {
+      ytSuggestBox.style.display = "none";
+      return;
+    }
+    var i;
+    for (i = 0; i < list.length; i += 1) {
+      (function (txt, idx) {
+        var row = createEl("div", "yt-suggest-row");
+        var btn = createEl("button", "yt-suggest-text", (isRecent ? "\u23F2 " : "\uD83D\uDD0D ") + txt);
+        btn.type = "button";
+        btn.onclick = function () {
+          ytQuery.value = txt;
+          hideSuggestions();
+          searchYoutube();
+        };
+        row.appendChild(btn);
+        if (isRecent) {
+          var del = createEl("button", "yt-suggest-del", "\u00d7");
+          del.type = "button";
+          del.onclick = function () {
+            var arr = lsGet("hub_yt_searches", []);
+            arr.splice(idx, 1);
+            lsSet("hub_yt_searches", arr);
+            renderSuggestions(arr, true);
+          };
+          row.appendChild(del);
+        }
+        ytSuggestBox.appendChild(row);
+      })(list[i], i);
+    }
+    ytSuggestBox.style.display = "block";
+  }
+
+  function fetchSuggestions(q) {
+    var trimmed = trimStr(q);
+    if (!trimmed) {
+      renderSuggestions(lsGet("hub_yt_searches", []), true);
+      return;
+    }
+    xhrJson("GET", "/api/yt/suggest?q=" + encodeURIComponent(trimmed), null, 5000, function (err, data) {
+      if (trimStr(ytQuery.value) !== trimmed || err || !data) {
+        return;
+      }
+      renderSuggestions(data.suggestions || [], false);
+    });
+  }
+
   function searchYoutube() {
     var q = trimStr(ytQuery.value);
     if (!q) {
       ytStatus.innerHTML = "Hãy nhập từ khóa hoặc dán link YouTube.";
       return;
     }
+    hideSuggestions();
+    saveRecentSearch(q);
+    currentSearchQuery = q;
+    nextSearchToken = "";
     ytTab = "search";
     ytStatus.innerHTML = "Đang tìm kiếm trên YouTube...";
-    xhrJson("GET", "/api/yt/search?q=" + encodeURIComponent(q), null, 25000, function (err, data) {
+    var qs = "q=" + encodeURIComponent(q)
+      + "&sort=" + encodeURIComponent(ytSortSel.value || "relevance")
+      + "&dur=" + encodeURIComponent(ytDurSel.value || "any")
+      + "&when=" + encodeURIComponent(ytWhenSel.value || "any");
+    xhrJson("GET", "/api/yt/search?" + qs, null, 25000, function (err, data) {
       if (err) {
         ytStatus.innerHTML = "Lỗi tìm kiếm: " + err;
         return;
       }
       lastSearchItems = (data && data.items) ? data.items : [];
+      nextSearchToken = (data && data.next_token) ? data.next_token : "";
       renderYtTab();
       ytStatus.innerHTML = "Tìm thấy " + lastSearchItems.length + " kết quả. Chạm để phát.";
+    });
+  }
+
+  function loadMoreYoutube() {
+    if (!nextSearchToken) { return; }
+    var tok = nextSearchToken;
+    ytMoreBtn.disabled = true;
+    ytMoreBtn.innerHTML = "Đang tải thêm...";
+    xhrJson("GET", "/api/yt/search?token=" + encodeURIComponent(tok), null, 20000, function (err, data) {
+      ytMoreBtn.disabled = false;
+      ytMoreBtn.innerHTML = "Tải thêm kết quả";
+      if (err || !data) {
+        ytStatus.innerHTML = "Lỗi tải thêm: " + (err || "Không xác định");
+        return;
+      }
+      var extra = data.items || [];
+      var i;
+      for (i = 0; i < extra.length; i += 1) {
+        if (findYtIdx(lastSearchItems, extra[i].id) === -1) {
+          lastSearchItems.push(extra[i]);
+        }
+      }
+      nextSearchToken = data.next_token || "";
+      renderYtTab();
+      ytStatus.innerHTML = "Đang hiển thị " + lastSearchItems.length + " kết quả.";
     });
   }
 
@@ -1197,6 +1419,20 @@
       prepareVideo(nextQueued.id, nextQueued.title, 0, nextQueued);
       return;
     }
+    if (relatedItems.length > 0) {
+      var histIds = lsGet("hub_yt_hist", []);
+      var ri;
+      for (ri = 0; ri < relatedItems.length; ri += 1) {
+        if (relatedItems[ri].id !== currentYtId && findYtIdx(histIds.slice(0, 5), relatedItems[ri].id) === -1) {
+          prepareVideo(relatedItems[ri].id, relatedItems[ri].title, 0, relatedItems[ri]);
+          return;
+        }
+      }
+      if (relatedItems[0].id !== currentYtId) {
+        prepareVideo(relatedItems[0].id, relatedItems[0].title, 0, relatedItems[0]);
+        return;
+      }
+    }
     var curIdx = findYtIdx(lastSearchItems, currentYtId);
     if (curIdx !== -1 && curIdx + 1 < lastSearchItems.length) {
       var nextItem = lastSearchItems[curIdx + 1];
@@ -1204,10 +1440,43 @@
     }
   }, false);
 
+  ytQuery.onfocus = function () {
+    if (!trimStr(ytQuery.value)) {
+      renderSuggestions(lsGet("hub_yt_searches", []), true);
+    }
+  };
+  ytQuery.oninput = function () {
+    if (suggestTimer) { clearTimeout(suggestTimer); }
+    suggestTimer = setTimeout(function () {
+      fetchSuggestions(ytQuery.value);
+    }, 220);
+  };
+  ytQuery.onblur = function () {
+    setTimeout(hideSuggestions, 220);
+  };
+
+  ytSortSel.onchange = function () { if (currentSearchQuery) { ytQuery.value = currentSearchQuery; searchYoutube(); } };
+  ytDurSel.onchange = function () { if (currentSearchQuery) { ytQuery.value = currentSearchQuery; searchYoutube(); } };
+  ytWhenSel.onchange = function () { if (currentSearchQuery) { ytQuery.value = currentSearchQuery; searchYoutube(); } };
+  ytMoreBtn.onclick = loadMoreYoutube;
+
+  ytChannelBtn.onclick = function () {
+    var ch = ytChannelBtn.getAttribute("data-channel");
+    if (ch) {
+      ytQuery.value = ch;
+      searchYoutube();
+    }
+  };
+  ytDescBtn.onclick = function () {
+    var open = ytDescEl.style.display === "block";
+    ytDescEl.style.display = open ? "none" : "block";
+    ytDescBtn.innerHTML = open ? "Xem mô tả" : "Thu gọn mô tả";
+  };
+
   var ytTabBtns = document.getElementsByClassName("yt-tab-btn");
   for (idx = 0; idx < ytTabBtns.length; idx += 1) {
     ytTabBtns[idx].onclick = function () {
-      ytTab = this.getAttribute("data-tab") || "search";
+      ytTab = this.getAttribute("data-tab") || "feed";
       renderYtTab();
     };
   }
@@ -1216,6 +1485,10 @@
   for (idx = 0; idx < ytChips.length; idx += 1) {
     if (ytChips[idx].className.indexOf("rd-chip") === -1) {
       ytChips[idx].onclick = function () {
+        if (this.getAttribute("data-feed") === "1") {
+          loadHomeFeed();
+          return;
+        }
         ytQuery.value = this.getAttribute("data-q") || this.innerHTML;
         searchYoutube();
       };

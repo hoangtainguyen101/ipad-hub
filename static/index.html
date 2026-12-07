@@ -199,25 +199,65 @@
               <button type="button" id="yt-fav-btn" class="btn">&#9733; Lưu</button>
               <button type="button" id="yt-auto-btn" class="btn btn-on">Tự phát: BẬT</button>
             </div>
+
+            <div id="yt-info-box" class="yt-info-box" style="display:none;">
+              <div class="yt-info-head">
+                <button type="button" id="yt-channel-btn" class="btn btn-small yt-chan-btn"></button>
+                <span id="yt-info-stats" class="yt-info-stats"></span>
+                <button type="button" id="yt-desc-btn" class="btn btn-small">Xem mô tả</button>
+              </div>
+              <div id="yt-desc" class="yt-desc" style="display:none;"></div>
+            </div>
           </div>
         </div>
 
+        <div id="yt-suggest-box" class="yt-suggest-box" style="display:none;"></div>
+
         <div class="yt-tabs">
-          <button type="button" class="btn yt-tab-btn active" data-tab="search">Tìm kiếm</button>
+          <button type="button" id="yt-tab-feed" class="btn yt-tab-btn active" data-tab="feed">Đề xuất</button>
+          <button type="button" id="yt-tab-search" class="btn yt-tab-btn" data-tab="search">Tìm kiếm</button>
           <button type="button" id="yt-tab-queue" class="btn yt-tab-btn" data-tab="queue">Hàng đợi</button>
           <button type="button" class="btn yt-tab-btn" data-tab="favorites">Yêu thích</button>
           <button type="button" class="btn yt-tab-btn" data-tab="history">Lịch sử</button>
         </div>
 
+        <div id="yt-filter-bar" class="yt-filter-bar" style="display:none;">
+          <select id="yt-sort" class="yt-select">
+            <option value="relevance">Sắp xếp: Liên quan</option>
+            <option value="date">Mới nhất</option>
+            <option value="views">Xem nhiều nhất</option>
+          </select>
+          <select id="yt-dur" class="yt-select">
+            <option value="any">Độ dài: Tất cả</option>
+            <option value="short">Ngắn (&lt; 4 phút)</option>
+            <option value="medium">Trung bình (4–20p)</option>
+            <option value="long">Dài (&gt; 20 phút)</option>
+          </select>
+          <select id="yt-when" class="yt-select">
+            <option value="any">Ngày: Mọi lúc</option>
+            <option value="today">Hôm nay</option>
+            <option value="week">Tuần này</option>
+            <option value="month">Tháng này</option>
+          </select>
+        </div>
+
         <div id="yt-chips" class="yt-chips">
+          <button type="button" class="yt-chip" data-feed="1">Đề xuất cho bạn</button>
+          <button type="button" class="yt-chip" data-q="Thịnh hành Việt Nam">Thịnh hành VN</button>
           <button type="button" class="yt-chip" data-q="Nhạc Việt">Nhạc Việt</button>
-          <button type="button" class="yt-chip" data-q="Lofi">Lofi</button>
-          <button type="button" class="yt-chip" data-q="Tin tức">Tin tức</button>
-          <button type="button" class="yt-chip" data-q="Phim hài">Phim hài</button>
-          <button type="button" class="yt-chip" data-q="Podcast">Podcast</button>
+          <button type="button" class="yt-chip" data-q="Phim hoạt hình anime">Phim / Anime</button>
+          <button type="button" class="yt-chip" data-q="Lofi Chill">Lofi / Chill</button>
+          <button type="button" class="yt-chip" data-q="Game review gameplay">Trò chơi</button>
+          <button type="button" class="yt-chip" data-q="Tin tức thời sự">Tin tức</button>
+          <button type="button" class="yt-chip" data-q="Hài kịch Việt">Hài kịch</button>
+          <button type="button" class="yt-chip" data-q="Bóng đá highlight">Thể thao</button>
+          <button type="button" class="yt-chip" data-q="Podcast hay">Podcast</button>
         </div>
 
         <div id="yt-results" class="yt-results"></div>
+        <div id="yt-more-wrap" class="yt-more-wrap" style="display:none;">
+          <button type="button" id="yt-more-btn" class="btn btn-primary">Tải thêm kết quả</button>
+        </div>
       </div>
     </div>
 
