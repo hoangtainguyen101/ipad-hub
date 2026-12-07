@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="iPadOS Hub">
+  <link rel="apple-touch-icon" href="/icon-180.png">
+  <title>iPadOS Hub Pro</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+
+    <!-- PIN LOCK OVERLAY -->
+    <div id="pin-overlay" class="pin-overlay" style="display:none;">
+      <div class="pin-card">
+        <div class="pin-title">iPadOS Hub Pro</div>
+        <div id="pin-status" class="pin-status">Nhập mã PIN để mở khóa</div>
+        <div id="pin-display" class="pin-display">&nbsp;</div>
+        <div class="pin-pad">
+          <div class="pin-row">
+            <button type="button" class="pin-key" data-key="1">1</button>
+            <button type="button" class="pin-key" data-key="2">2</button>
+            <button type="button" class="pin-key" data-key="3">3</button>
+          </div>
+          <div class="pin-row">
+            <button type="button" class="pin-key" data-key="4">4</button>
+            <button type="button" class="pin-key" data-key="5">5</button>
+            <button type="button" class="pin-key" data-key="6">6</button>
+          </div>
+          <div class="pin-row">
+            <button type="button" class="pin-key" data-key="7">7</button>
+            <button type="button" class="pin-key" data-key="8">8</button>
+            <button type="button" class="pin-key" data-key="9">9</button>
+          </div>
+          <div class="pin-row">
+            <button type="button" id="pin-bs-btn" class="pin-key pin-key-fn">&#9003;</button>
+            <button type="button" class="pin-key" data-key="0">0</button>
+            <button type="button" id="pin-go-btn" class="pin-key pin-key-ok">Mở khóa</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- HOME VIEW -->
+    <div id="view-home" class="view active">
+      <div class="status-bar">
+        <div class="status-left">
+          <span id="clock-time" class="clock-time">--:--</span>
+          <span id="clock-date" class="clock-date">--/--/----</span>
+        </div>
+        <div class="status-right">
+          <span class="pc-pill">
+            <span id="pc-status-dot" class="status-dot dot-wait"></span>
+            <span id="pc-status-text">Đang kiểm tra...</span>
+          </span>
+        </div>
+      </div>
+
+      <div class="home-main">
+        <div class="home-header">
+          <div class="home-title">iPadOS Hub Pro</div>
+          <div class="home-subtitle">Trung tâm giải trí &amp; điều khiển cho iPad mini</div>
+        </div>
+
+        <div class="icon-grid">
+          <button type="button" class="app-tile" data-action="youtube">
+            <span class="app-icon icon-yt">
+              <svg viewBox="0 0 64 64" width="44" height="44"><polygon points="24,18 50,32 24,46" fill="#ffffff"/></svg>
+            </span>
+            <span class="app-label">YouTube Pro</span>
+          </button>
+
+          <button type="button" class="app-tile" data-action="reader" data-url="https://vnexpress.net">
+            <span class="app-icon icon-reader">
+              <span class="icon-glyph">60</span>
+            </span>
+            <span class="app-label">Đọc Báo 60fps</span>
+          </button>
+
+          <button type="button" class="app-tile" data-action="chrome" data-url="https://www.google.com">
+            <span class="app-icon icon-chrome">
+              <svg viewBox="0 0 64 64" width="44" height="44"><circle cx="32" cy="32" r="20" fill="none" stroke="#ffffff" stroke-width="5"/><circle cx="32" cy="32" r="8" fill="#ffffff"/></svg>
+            </span>
+            <span class="app-label">Chrome Đời Mới</span>
+          </button>
+
+          <button type="button" class="app-tile" data-action="notes">
+            <span class="app-icon icon-notes">
+              <span class="icon-glyph">&#9998;</span>
+            </span>
+            <span class="app-label">Ghi Chú</span>
+          </button>
+
+          <button type="button" class="app-tile" data-action="clock">
+            <span class="app-icon icon-clock">
+              <span class="icon-glyph">&#9200;</span>
+            </span>
+            <span class="app-label">Đồng Hồ Bàn</span>
+          </button>
+
+          <button type="button" class="app-tile" data-action="reader" data-url="https://vnexpress.net">
+            <span class="app-icon icon-vne">
+              <span class="icon-glyph">VnE</span>
+            </span>
+            <span class="app-label">VnExpress</span>
+          </button>
+
+          <button type="button" class="app-tile" data-action="reader" data-url="https://vi.wikipedia.org">
+            <span class="app-icon icon-wiki">
+              <span class="icon-glyph">W</span>
+            </span>
+            <span class="app-label">Wikipedia</span>
+          </button>
+
+          <button type="button" class="app-tile" data-action="chrome" data-url="https://chatgpt.com">
+            <span class="app-icon icon-gpt">
+              <svg viewBox="0 0 64 64" width="40" height="40"><circle cx="32" cy="32" r="16" fill="none" stroke="#ffffff" stroke-width="4"/><path d="M32 10 L32 22 M32 42 L32 54 M10 32 L22 32 M42 32 L54 32" stroke="#ffffff" stroke-width="4" stroke-linecap="round"/></svg>
+            </span>
+            <span class="app-label">ChatGPT</span>
+          </button>
+
+          <button type="button" class="app-tile" data-action="chrome" data-url="https://m.facebook.com">
+            <span class="app-icon icon-fb">
+              <span class="icon-glyph">f</span>
+            </span>
+            <span class="app-label">Facebook</span>
+          </button>
+
+          <button type="button" class="app-tile" data-action="chrome" data-url="https://www.google.com">
+            <span class="app-icon icon-google">
+              <span class="icon-glyph">G</span>
+            </span>
+            <span class="app-label">Google</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="dock-wrap">
+        <div class="dock">
+          <button type="button" id="dock-home" class="dock-btn active">Home</button>
+          <button type="button" id="dock-yt" class="dock-btn">YouTube</button>
+          <button type="button" id="dock-reader" class="dock-btn">Đọc Web</button>
+          <button type="button" id="dock-chrome" class="dock-btn">Chrome</button>
+          <button type="button" id="dock-clock" class="dock-btn">Đồng hồ</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- YOUTUBE PRO VIEW -->
+    <div id="view-youtube" class="view">
+      <div class="toolbar">
+        <div class="toolbar-cell toolbar-shrink">
+          <button type="button" id="yt-home-btn" class="btn">Home</button>
+        </div>
+        <div class="toolbar-cell toolbar-grow">
+          <form id="yt-search-form" class="inline-form">
+            <div class="form-cell form-input-cell">
+              <input type="text" id="yt-query" class="text-input" placeholder="Tìm YouTube hoặc dán link..." autocomplete="off" autocorrect="off" autocapitalize="none">
+            </div>
+            <div class="form-cell form-btn-cell">
+              <button type="submit" id="yt-search-btn" class="btn btn-primary">Tìm</button>
+            </div>
+          </form>
+        </div>
+        <div class="toolbar-cell toolbar-shrink">
+          <button type="button" id="yt-quality-btn" class="btn btn-accent">360p</button>
+          <button type="button" id="yt-sb-btn" class="btn btn-on">Bỏ QC: BẬT</button>
+        </div>
+      </div>
+
+      <div class="yt-body">
+        <div class="yt-player-box">
+          <div class="yt-video-wrap">
+            <video id="yt-video" controls="controls" webkit-playsinline="webkit-playsinline" playsinline="playsinline" preload="auto"></video>
+          </div>
+          <div class="yt-meta">
+            <div id="yt-now-title" class="yt-now-title">Chưa phát video</div>
+            <div id="yt-status" class="yt-status">Nhập từ khóa hoặc dán link YouTube để xem H.264.</div>
+            <button type="button" id="yt-play-btn" class="btn btn-play" style="display:none;">&#9654; Bấm để phát video</button>
+
+            <div class="yt-scrubber-row">
+              <span id="yt-cur-time" class="yt-time-lbl">0:00</span>
+              <div class="yt-seek-cell">
+                <input type="range" id="yt-seek-bar" class="yt-seek-bar" min="0" max="100" value="0">
+              </div>
+              <span id="yt-tot-time" class="yt-time-lbl yt-time-right">0:00</span>
+            </div>
+
+            <div class="yt-pro-row">
+              <button type="button" class="btn yt-seek-btn" data-seek="-30">-30s</button>
+              <button type="button" class="btn yt-seek-btn" data-seek="-10">-10s</button>
+              <button type="button" class="btn yt-seek-btn" data-seek="10">+10s</button>
+              <button type="button" class="btn yt-seek-btn" data-seek="30">+30s</button>
+              <button type="button" id="yt-speed-btn" class="btn">1x</button>
+              <button type="button" id="yt-fav-btn" class="btn">&#9733; Lưu</button>
+              <button type="button" id="yt-auto-btn" class="btn btn-on">Tự phát: BẬT</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="yt-tabs">
+          <button type="button" class="btn yt-tab-btn active" data-tab="search">Tìm kiếm</button>
+          <button type="button" id="yt-tab-queue" class="btn yt-tab-btn" data-tab="queue">Hàng đợi</button>
+          <button type="button" class="btn yt-tab-btn" data-tab="favorites">Yêu thích</button>
+          <button type="button" class="btn yt-tab-btn" data-tab="history">Lịch sử</button>
+        </div>
+
+        <div id="yt-chips" class="yt-chips">
+          <button type="button" class="yt-chip" data-q="Nhạc Việt">Nhạc Việt</button>
+          <button type="button" class="yt-chip" data-q="Lofi">Lofi</button>
+          <button type="button" class="yt-chip" data-q="Tin tức">Tin tức</button>
+          <button type="button" class="yt-chip" data-q="Phim hài">Phim hài</button>
+          <button type="button" class="yt-chip" data-q="Podcast">Podcast</button>
+        </div>
+
+        <div id="yt-results" class="yt-results"></div>
+      </div>
+    </div>
+
+    <!-- NATIVE 60FPS READER VIEW -->
+    <div id="view-reader" class="view">
+      <div class="toolbar">
+        <div class="toolbar-cell toolbar-shrink">
+          <button type="button" id="rd-home-btn" class="btn">Home</button>
+          <button type="button" id="rd-back-btn" class="btn btn-icon" title="Quay lại">&#9664;</button>
+        </div>
+        <div class="toolbar-cell toolbar-grow">
+          <form id="rd-url-form" class="inline-form">
+            <div class="form-cell form-input-cell">
+              <input type="text" id="rd-url" class="text-input" placeholder="Nhập URL bài báo..." autocomplete="off" autocorrect="off" autocapitalize="none">
+            </div>
+            <div class="form-cell form-btn-cell">
+              <button type="submit" id="rd-go-btn" class="btn btn-primary">Đọc</button>
+            </div>
+          </form>
+        </div>
+        <div class="toolbar-cell toolbar-shrink">
+          <button type="button" id="rd-font-dec" class="btn">A-</button>
+          <button type="button" id="rd-font-inc" class="btn">A+</button>
+          <button type="button" id="rd-theme-btn" class="btn">Giấy</button>
+        </div>
+      </div>
+
+      <div id="reader-scroll" class="rd-body">
+        <div class="rd-chips">
+          <button type="button" class="yt-chip rd-chip" data-url="https://vnexpress.net">VnExpress</button>
+          <button type="button" class="yt-chip rd-chip" data-url="https://dantri.com.vn">Dân Trí</button>
+          <button type="button" class="yt-chip rd-chip" data-url="https://tuoitre.vn">Tuổi Trẻ</button>
+          <button type="button" class="yt-chip rd-chip" data-url="https://vi.wikipedia.org">Wikipedia</button>
+          <button type="button" class="yt-chip rd-chip" data-url="https://genk.vn">GenK</button>
+        </div>
+        <div id="reader-status" class="rd-status">Chọn trang báo hoặc nhập URL để đọc mượt 60fps.</div>
+        <div id="reader-content" class="rd-content"></div>
+      </div>
+    </div>
+
+    <!-- REMOTE CHROME VIEW -->
+    <div id="view-chrome" class="view">
+      <div class="chrome-toolbar">
+        <div class="chrome-row">
+          <div class="toolbar-cell toolbar-shrink">
+            <button type="button" id="ch-home-btn" class="btn">Home</button>
+            <button type="button" id="ch-back-btn" class="btn btn-icon" title="Quay lại">&#9664;</button>
+            <button type="button" id="ch-fwd-btn" class="btn btn-icon" title="Tiến tới">&#9654;</button>
+            <button type="button" id="ch-reload-btn" class="btn btn-icon" title="Tải lại">&#8635;</button>
+          </div>
+          <div class="toolbar-cell toolbar-grow">
+            <form id="ch-url-form" class="inline-form">
+              <div class="form-cell form-input-cell">
+                <input type="text" id="ch-url" class="text-input" placeholder="Nhập URL hoặc tìm kiếm..." autocomplete="off" autocorrect="off" autocapitalize="none">
+              </div>
+              <div class="form-cell form-btn-cell">
+                <button type="submit" id="ch-go-btn" class="btn btn-primary">Đi</button>
+              </div>
+            </form>
+          </div>
+        </div>
+        <div class="chrome-row chrome-row-actions">
+          <button type="button" id="ch-kb-btn" class="btn">&#9000; Phím</button>
+          <button type="button" id="ch-up-btn" class="btn">&#9650; Lên</button>
+          <button type="button" id="ch-down-btn" class="btn">&#9660; Xuống</button>
+          <button type="button" id="ch-fit-btn" class="btn">&#8862; Khớp</button>
+          <button type="button" id="ch-stop-btn" class="btn btn-danger">&#10005; Tắt</button>
+        </div>
+      </div>
+
+      <div id="kb-bar" class="kb-bar" style="display:none;">
+        <form id="kb-form" class="inline-form">
+          <div class="form-cell form-input-cell">
+            <input type="text" id="kb-input" class="text-input" placeholder="Gõ chữ gửi vào trang web..." autocomplete="off">
+          </div>
+          <div class="form-cell form-btn-cell">
+            <button type="submit" id="kb-send-btn" class="btn btn-primary">Gửi</button>
+            <button type="button" id="kb-enter-btn" class="btn">Enter &#8629;</button>
+            <button type="button" id="kb-bs-btn" class="btn">&#9003;</button>
+          </div>
+        </form>
+      </div>
+
+      <div id="chrome-viewport" class="chrome-viewport">
+        <div id="chrome-status" class="chrome-status">Đang kết nối Chrome trên PC...</div>
+        <canvas id="remote-canvas" width="800" height="520"></canvas>
+        <div id="tap-dot" class="tap-dot" style="display:none;"></div>
+      </div>
+    </div>
+
+    <!-- NOTES VIEW -->
+    <div id="view-notes" class="view">
+      <div class="toolbar">
+        <div class="toolbar-cell toolbar-shrink">
+          <button type="button" id="nt-home-btn" class="btn">Home</button>
+        </div>
+        <div class="toolbar-cell toolbar-grow">
+          <span class="toolbar-title">Ghi Chú</span>
+          <span id="nt-save-status" class="nt-save-status">Đã lưu</span>
+        </div>
+        <div class="toolbar-cell toolbar-shrink">
+          <button type="button" id="nt-new-btn" class="btn btn-primary">+ Mới</button>
+          <button type="button" id="nt-del-btn" class="btn btn-danger">Xóa</button>
+        </div>
+      </div>
+
+      <div class="nt-body">
+        <div id="notes-list" class="nt-sidebar"></div>
+        <div class="nt-editor">
+          <input type="text" id="note-title" class="text-input nt-title-input" placeholder="Tiêu đề ghi chú...">
+          <textarea id="note-body" class="nt-textarea" placeholder="Nhập nội dung ghi chú..."></textarea>
+        </div>
+      </div>
+    </div>
+
+    <!-- STANDBY DESK CLOCK VIEW -->
+    <div id="view-clock" class="view">
+      <div class="ck-top">
+        <button type="button" id="ck-home-btn" class="btn">Home</button>
+      </div>
+      <div class="ck-center">
+        <div id="ck-big-time" class="ck-big-time">00:00:00</div>
+        <div id="ck-big-date" class="ck-big-date">--/--/----</div>
+        <div class="ck-pomo-box">
+          <div class="ck-pomo-label">Pomodoro Tập Trung</div>
+          <div id="ck-pomo-time" class="ck-pomo-time">25:00</div>
+          <div class="ck-pomo-actions">
+            <button type="button" id="ck-pomo-toggle" class="btn btn-primary">Bắt đầu</button>
+            <button type="button" id="ck-pomo-reset" class="btn">Đặt lại</button>
+          </div>
+          <div id="ck-pomo-status" class="ck-pomo-status"></div>
+        </div>
+      </div>
+    </div>
+
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>

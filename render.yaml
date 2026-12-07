@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: ipad-hub
+    runtime: docker
+    plan: free
+    autoDeploy: true
+    healthCheckPath: /api/health
+    envVars:
+      - key: HUB_PIN
+        value: "1432"
+      - key: CHROME_PATH
+        value: /usr/bin/chromium

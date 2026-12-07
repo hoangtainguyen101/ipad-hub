@@ -1,0 +1,1119 @@
+use axum::{
+    extract::{Path, Query, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    path::{Path as StdPath, PathBuf},
+    process::Stdio,
+    sync::{Arc, Mutex as StdMutex},
+};
+use tokio::{
+    io::AsyncReadExt,
+    process::{Child, Command},
+    sync::Mutex,
+    time::{sleep, Duration, Instant},
+};
+
+const THUMB_CACHE_MAX: usize = 64;
+const HLS_READY_TIMEOUT: Duration = Duration::from_secs(25);
+const HLS_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+pub struct YoutubeService {
+    yt_dlp: Option<PathBuf>,
+    ffmpeg: Option<PathBuf>,
+    cookies_path: Option<PathBuf>,
+    http: reqwest::Client,
+    thumb_cache: StdMutex<HashMap<String, Vec<u8>>>,
+    prepare_lock: Mutex<()>,
+    active_ffmpeg: Mutex<Option<Child>>,
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    q: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PrepareQuery {
+    quality: Option<String>,
+    start: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct SearchItem {
+    id: String,
+    title: String,
+    channel: String,
+    duration: String,
+    duration_secs: Option<u64>,
+    thumb: String,
+}
+
+#[derive(Serialize)]
+struct SearchResponse {
+    items: Vec<SearchItem>,
+}
+
+#[derive(Serialize)]
+struct PrepareResponse {
+    hls_url: String,
+    title: String,
+    mode: &'static str,
+    duration_secs: Option<u64>,
+    start: u64,
+}
+
+#[derive(Serialize, Debug, PartialEq)]
+struct SponsorSegment {
+    start: f64,
+    end: f64,
+    category: String,
+}
+
+#[derive(Serialize)]
+struct SponsorsResponse {
+    segments: Vec<SponsorSegment>,
+}
+
+impl YoutubeService {
+    pub fn new() -> Self {
+        let mut yt_dlp_fallbacks = Vec::new();
+        let mut ffmpeg_fallbacks = Vec::new();
+
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            let local = PathBuf::from(&local_app);
+            yt_dlp_fallbacks.push(local.join("Microsoft\\WinGet\\Links\\yt-dlp.exe"));
+            ffmpeg_fallbacks.push(local.join("Microsoft\\WinGet\\Links\\ffmpeg.exe"));
+            if let Ok(entries) = std::fs::read_dir(local.join("Programs\\Python")) {
+                for entry in entries.flatten() {
+                    yt_dlp_fallbacks.push(entry.path().join("Scripts\\yt-dlp.exe"));
+                }
+            }
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let scoop = PathBuf::from(profile).join("scoop\\shims");
+            yt_dlp_fallbacks.push(scoop.join("yt-dlp.exe"));
+            ffmpeg_fallbacks.push(scoop.join("ffmpeg.exe"));
+        }
+        yt_dlp_fallbacks.push(PathBuf::from("C:\\ProgramData\\chocolatey\\bin\\yt-dlp.exe"));
+        ffmpeg_fallbacks.push(PathBuf::from("C:\\ProgramData\\chocolatey\\bin\\ffmpeg.exe"));
+        ffmpeg_fallbacks.push(PathBuf::from("C:\\ffmpeg\\bin\\ffmpeg.exe"));
+        ffmpeg_fallbacks.push(PathBuf::from("C:\\Program Files\\ffmpeg\\bin\\ffmpeg.exe"));
+
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
+        let cookies_path = std::env::var("YT_COOKIES_B64")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .and_then(|b64| decode_base64(&b64))
+            .filter(|bytes| !bytes.is_empty())
+            .and_then(|bytes| {
+                let path = std::env::temp_dir().join("ipad-hub-yt-cookies.txt");
+                std::fs::write(&path, bytes).ok().map(|()| path)
+            });
+
+        Self {
+            yt_dlp: resolve_tool("YT_DLP_PATH", "yt-dlp", &yt_dlp_fallbacks),
+            ffmpeg: resolve_tool("FFMPEG_PATH", "ffmpeg", &ffmpeg_fallbacks),
+            cookies_path,
+            http,
+            thumb_cache: StdMutex::new(HashMap::new()),
+            prepare_lock: Mutex::new(()),
+            active_ffmpeg: Mutex::new(None),
+        }
+    }
+
+    pub fn is_yt_dlp_available(&self) -> bool {
+        self.yt_dlp.is_some()
+    }
+
+    pub fn is_ffmpeg_available(&self) -> bool {
+        self.ffmpeg.is_some()
+    }
+
+    pub async fn shutdown(&self) {
+        self.kill_active_ffmpeg().await;
+        let _ = tokio::fs::remove_dir_all(hls_root_dir()).await;
+    }
+
+    async fn kill_active_ffmpeg(&self) {
+        let child_opt = self.active_ffmpeg.lock().await.take();
+        if let Some(mut child) = child_opt {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+    }
+}
+
+pub fn router(service: Arc<YoutubeService>) -> Router {
+    Router::new()
+        .route("/api/yt/search", get(handle_search))
+        .route("/api/yt/thumb/:id", get(handle_thumb))
+        .route("/api/yt/sponsors/:id", get(handle_sponsors))
+        .route("/api/yt/prepare/:id", post(handle_prepare))
+        .route("/api/yt/hls/:key/:file", get(handle_hls))
+        .with_state(service)
+}
+
+fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": msg.into() }))).into_response()
+}
+
+fn resolve_tool(env_key: &str, name: &str, fallbacks: &[PathBuf]) -> Option<PathBuf> {
+    if let Ok(custom) = std::env::var(env_key) {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+            if let Some(found) = find_on_path(trimmed) {
+                return Some(found);
+            }
+        }
+    }
+    find_on_path(name)
+        .or_else(|| fallbacks.iter().find(|p| p.is_file()).cloned())
+}
+
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    let exe_name = if cfg!(windows) && !name.to_ascii_lowercase().ends_with(".exe") {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(&exe_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        let plain = dir.join(name);
+        if plain.is_file() {
+            return Some(plain);
+        }
+    }
+    None
+}
+
+fn hls_root_dir() -> PathBuf {
+    std::env::temp_dir().join("ipad-hub-hls")
+}
+
+pub fn validate_video_id(id: &str) -> bool {
+    id.len() == 11
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+pub fn validate_hls_key(key: &str) -> bool {
+    (1..=48).contains(&key.len())
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+pub fn validate_hls_file(file: &str) -> bool {
+    if file == "index.m3u8" {
+        return true;
+    }
+    file.strip_prefix("seg_")
+        .and_then(|s| s.strip_suffix(".ts"))
+        .is_some_and(|digits| digits.len() == 4 && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn take_id_token(s: &str) -> Option<String> {
+    let end = s
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .unwrap_or(s.len());
+    let token = &s[..end];
+    validate_video_id(token).then(|| token.to_string())
+}
+
+pub fn extract_video_id_from_url(input: &str) -> Option<String> {
+    // ASCII lowercasing preserves byte offsets so slices into `input` stay valid.
+    let lower = input.to_ascii_lowercase();
+    for prefix in [
+        "youtu.be/",
+        "youtube.com/shorts/",
+        "youtube.com/embed/",
+        "youtube.com/live/",
+    ] {
+        if let Some(idx) = lower.find(prefix) {
+            if let Some(id) = take_id_token(&input[idx + prefix.len()..]) {
+                return Some(id);
+            }
+        }
+    }
+    if let Some(idx) = lower.find("youtube.com/watch") {
+        let rest = &input[idx + "youtube.com/watch".len()..];
+        let query_end = rest.find(|c: char| c.is_whitespace() || c == '#').unwrap_or(rest.len());
+        for part in rest[..query_end].split(['?', '&']) {
+            if let Some(val) = part.strip_prefix("v=").or_else(|| part.strip_prefix("V=")) {
+                if let Some(id) = take_id_token(val) {
+                    return Some(id);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let (mut buf, mut bits, mut padded) = (0u32, 0u8, false);
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            padded = true;
+            continue;
+        }
+        if padded {
+            return None;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+fn parse_duration_val(val: Option<&Value>) -> Option<u64> {
+    let secs = val.and_then(Value::as_f64)?;
+    (secs.is_finite() && secs >= 0.0).then(|| secs.round() as u64)
+}
+
+fn parse_duration_str(s: &str) -> Option<u64> {
+    let s = s.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("na") || s.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let secs: f64 = s.parse().ok()?;
+    (secs.is_finite() && secs >= 0.0).then(|| secs.round() as u64)
+}
+
+fn format_duration(total: Option<u64>) -> String {
+    let Some(total) = total else {
+        return String::new();
+    };
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+fn yt_dlp_command(yt_dlp: &StdPath, cookies_path: Option<&StdPath>) -> Command {
+    let mut cmd = Command::new(yt_dlp);
+    cmd.stdin(Stdio::null());
+    if let Some(cookies) = cookies_path {
+        cmd.arg("--cookies").arg(cookies);
+    }
+    cmd
+}
+
+async fn handle_search(
+    State(svc): State<Arc<YoutubeService>>,
+    Query(query): Query<SearchQuery>,
+) -> Response {
+    let q = query.q.unwrap_or_default();
+    let q = q.trim();
+    if q.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "Query 'q' must not be empty");
+    }
+    let Some(yt_dlp) = svc.yt_dlp.as_ref() else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "yt-dlp not found");
+    };
+
+    let direct_id = if validate_video_id(q) {
+        Some(q.to_string())
+    } else {
+        extract_video_id_from_url(q)
+    };
+
+    let mut cmd = yt_dlp_command(yt_dlp, svc.cookies_path.as_deref());
+    if let Some(id) = direct_id {
+        let watch_url = format!("https://www.youtube.com/watch?v={id}");
+        cmd.args(["--dump-single-json", "--no-warnings", "--", &watch_url]);
+    } else {
+        cmd.args([
+            "--dump-single-json",
+            "--flat-playlist",
+            "--no-warnings",
+            "--default-search",
+            "ytsearch12",
+            "--",
+            q,
+        ]);
+    }
+
+    let out = match cmd.output().await {
+        Ok(o) => o,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("yt-dlp failed: {e}")),
+    };
+    if !out.status.success() {
+        let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return json_error(
+            StatusCode::BAD_GATEWAY,
+            if err_txt.is_empty() { "yt-dlp search failed".into() } else { err_txt },
+        );
+    }
+
+    let root: Value = match serde_json::from_slice(&out.stdout) {
+        Ok(v) => v,
+        Err(e) => return json_error(StatusCode::BAD_GATEWAY, format!("Invalid yt-dlp JSON: {e}")),
+    };
+
+    let entries: Vec<&Value> = match root.get("entries").and_then(Value::as_array) {
+        Some(arr) => arr.iter().collect(),
+        None => vec![&root],
+    };
+
+    let mut items = Vec::new();
+    for entry in entries {
+        let Some(id) = entry.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if !validate_video_id(id) {
+            continue;
+        }
+        let title = entry
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("Untitled")
+            .to_string();
+        let channel = entry
+            .get("channel")
+            .or_else(|| entry.get("uploader"))
+            .or_else(|| entry.get("channel_name"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let duration_secs = parse_duration_val(entry.get("duration"));
+        items.push(SearchItem {
+            id: id.to_string(),
+            title,
+            channel,
+            duration: format_duration(duration_secs),
+            duration_secs,
+            thumb: format!("/api/yt/thumb/{id}"),
+        });
+    }
+
+    (StatusCode::OK, Json(SearchResponse { items })).into_response()
+}
+
+async fn handle_thumb(
+    State(svc): State<Arc<YoutubeService>>,
+    Path(id): Path<String>,
+) -> Response {
+    if !validate_video_id(&id) {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid video ID");
+    }
+
+    if let Some(cached) = svc.thumb_cache.lock().unwrap().get(&id).cloned() {
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "image/jpeg"),
+                (header::CACHE_CONTROL, "public, max-age=86400"),
+            ],
+            cached,
+        )
+            .into_response();
+    }
+
+    let url = format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg");
+    let resp = match svc.http.get(&url).send().await {
+        Ok(r) => r,
+        Err(e) => return json_error(StatusCode::BAD_GATEWAY, format!("Thumbnail fetch failed: {e}")),
+    };
+    if !resp.status().is_success() {
+        return json_error(StatusCode::NOT_FOUND, "Thumbnail not found");
+    }
+    let bytes = match resp.bytes().await {
+        Ok(b) if !b.is_empty() => b.to_vec(),
+        _ => return json_error(StatusCode::BAD_GATEWAY, "Empty thumbnail response"),
+    };
+
+    {
+        let mut cache = svc.thumb_cache.lock().unwrap();
+        if cache.len() >= THUMB_CACHE_MAX {
+            if let Some(evict) = cache.keys().next().cloned() {
+                cache.remove(&evict);
+            }
+        }
+        cache.insert(id, bytes.clone());
+    }
+
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "image/jpeg"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+fn parse_sponsor_segments(body: &str) -> Vec<SponsorSegment> {
+    let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(body) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let seg = item.get("segment")?.as_array()?;
+            let start = seg.first()?.as_f64()?;
+            let end = seg.get(1)?.as_f64()?;
+            if !start.is_finite() || !end.is_finite() || start < 0.0 || end <= start {
+                return None;
+            }
+            let category = item.get("category")?.as_str()?.trim();
+            if category.is_empty() {
+                return None;
+            }
+            Some(SponsorSegment {
+                start,
+                end,
+                category: category.to_string(),
+            })
+        })
+        .collect()
+}
+
+async fn handle_sponsors(
+    State(svc): State<Arc<YoutubeService>>,
+    Path(id): Path<String>,
+) -> Response {
+    if !validate_video_id(&id) {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid video ID");
+    }
+    let url = format!(
+        "https://sponsor.ajay.app/api/skipSegments?videoID={id}&categories=%5B%22sponsor%22%2C%22selfpromo%22%2C%22intro%22%2C%22outro%22%2C%22interaction%22%5D"
+    );
+    let segments = match svc.http.get(&url).timeout(Duration::from_secs(4)).send().await {
+        Ok(resp) if resp.status().is_success() => match resp.text().await {
+            Ok(body) => parse_sponsor_segments(&body),
+            Err(_) => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
+    (StatusCode::OK, Json(SponsorsResponse { segments })).into_response()
+}
+
+fn parse_yt_dlp_prepare(
+    stdout: &str,
+) -> Result<(String, String, String, Option<u64>, Vec<String>), String> {
+    let lines: Vec<&str> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let url_count = lines
+        .iter()
+        .rev()
+        .take(2)
+        .take_while(|l| l.starts_with("http://") || l.starts_with("https://"))
+        .count();
+    if url_count == 0 || lines.len() < url_count + 4 {
+        return Err("Unexpected yt-dlp stream output".to_string());
+    }
+    let url_start = lines.len() - url_count;
+    let duration_secs = parse_duration_str(lines[url_start - 1]);
+    let acodec = lines[url_start - 2].to_string();
+    let vcodec = lines[url_start - 3].to_string();
+    let title = lines[..url_start - 3].join(" ");
+    let urls = lines[url_start..].iter().map(|s| (*s).to_string()).collect();
+    Ok((title, vcodec, acodec, duration_secs, urls))
+}
+
+fn push_ffmpeg_input(args: &mut Vec<String>, start: u64, url: &str) {
+    if start > 0 {
+        args.extend(["-ss".into(), start.to_string()]);
+    }
+    args.extend(["-i".into(), url.to_string()]);
+}
+
+fn build_ffmpeg_args(
+    quality: &str,
+    vcodec: &str,
+    acodec: &str,
+    urls: &[String],
+    start: u64,
+    seg_pattern: &StdPath,
+    m3u8_path: &StdPath,
+) -> (&'static str, Vec<String>) {
+    let ac_lower = acodec.to_ascii_lowercase();
+    let mut args: Vec<String> = vec![
+        "-nostdin".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-fflags".into(),
+        "+genpts".into(),
+    ];
+
+    let mode = if quality == "audio" {
+        push_ffmpeg_input(&mut args, start, &urls[0]);
+        args.push("-vn".into());
+        if ac_lower.starts_with("mp4a") || ac_lower.starts_with("aac") {
+            args.extend(["-c:a".into(), "copy".into()]);
+        } else {
+            args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "128k".into()]);
+        }
+        "audio"
+    } else {
+        if urls.len() >= 2 {
+            push_ffmpeg_input(&mut args, start, &urls[0]);
+            push_ffmpeg_input(&mut args, start, &urls[1]);
+            args.extend([
+                "-map".into(),
+                "0:v:0".into(),
+                "-map".into(),
+                "1:a:0".into(),
+            ]);
+        } else {
+            push_ffmpeg_input(&mut args, start, &urls[0]);
+        }
+
+        let vc_lower = vcodec.to_ascii_lowercase();
+        let is_h264 = vc_lower.starts_with("avc1") || vc_lower.starts_with("h264");
+        let copy_audio = ac_lower.starts_with("mp4a")
+            || ac_lower.starts_with("aac")
+            || ac_lower.starts_with("mp3")
+            || ac_lower == "na"
+            || ac_lower == "unknown"
+            || ac_lower == "none";
+
+        if is_h264 {
+            args.extend(["-c:v".into(), "copy".into()]);
+            if !urls[0].to_ascii_lowercase().contains(".m3u8") {
+                args.extend(["-bsf:v".into(), "h264_mp4toannexb".into()]);
+            }
+            if copy_audio {
+                args.extend(["-c:a".into(), "copy".into()]);
+            } else {
+                args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "128k".into()]);
+            }
+            "copy"
+        } else {
+            args.extend([
+                "-c:v".into(),
+                "libx264".into(),
+                "-preset".into(),
+                "ultrafast".into(),
+                "-profile:v".into(),
+                "main".into(),
+                "-level".into(),
+                "3.1".into(),
+                "-pix_fmt".into(),
+                "yuv420p".into(),
+                "-vf".into(),
+                "scale='min(1280,iw)':-2".into(),
+                "-c:a".into(),
+                "aac".into(),
+                "-b:a".into(),
+                "128k".into(),
+            ]);
+            "transcode"
+        }
+    };
+
+    args.extend([
+        "-avoid_negative_ts".into(),
+        "make_zero".into(),
+        "-f".into(),
+        "hls".into(),
+        "-hls_time".into(),
+        "2".into(),
+        "-hls_flags".into(),
+        "independent_segments".into(),
+        "-hls_list_size".into(),
+        "0".into(),
+        "-hls_playlist_type".into(),
+        "event".into(),
+        "-hls_segment_filename".into(),
+        seg_pattern.to_string_lossy().into_owned(),
+        m3u8_path.to_string_lossy().into_owned(),
+    ]);
+
+    (mode, args)
+}
+
+async fn is_hls_ready(m3u8_path: &StdPath, seg0_path: &StdPath, seg1_path: &StdPath) -> bool {
+    let Ok(playlist) = tokio::fs::read_to_string(m3u8_path).await else {
+        return false;
+    };
+    if !playlist.contains(".ts") {
+        return false;
+    }
+    if tokio::fs::metadata(seg1_path).await.is_ok_and(|m| m.len() > 0) {
+        return true;
+    }
+    playlist.contains("#EXT-X-ENDLIST")
+        && tokio::fs::metadata(seg0_path).await.is_ok_and(|m| m.len() > 0)
+}
+
+async fn handle_prepare(
+    State(svc): State<Arc<YoutubeService>>,
+    Path(id): Path<String>,
+    Query(query): Query<PrepareQuery>,
+) -> Response {
+    if !validate_video_id(&id) {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid video ID");
+    }
+    let quality = match query.quality.as_deref() {
+        None | Some("360") => "360",
+        Some("720") => "720",
+        Some("audio") => "audio",
+        Some(_) => return json_error(StatusCode::BAD_REQUEST, "Quality must be 360, 720, or audio"),
+    };
+    let start = query.start.unwrap_or(0).min(86400);
+    let Some(yt_dlp) = svc.yt_dlp.as_ref() else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "yt-dlp not found");
+    };
+    let Some(ffmpeg) = svc.ffmpeg.as_ref() else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "ffmpeg not found");
+    };
+
+    let _guard = svc.prepare_lock.lock().await;
+    svc.kill_active_ffmpeg().await;
+
+    let hls_root = hls_root_dir();
+    let _ = tokio::fs::remove_dir_all(&hls_root).await;
+
+    let fmt = match quality {
+        "audio" => "bestaudio[acodec^=mp4a][protocol^=http][protocol!=m3u8_native][protocol!=m3u8]/bestaudio[acodec^=mp4a]/bestaudio",
+        "720" => "bestvideo[vcodec^=avc1][height<=720][fps<=30][protocol^=http][protocol!=m3u8_native][protocol!=m3u8]+bestaudio[acodec^=mp4a][protocol^=http][protocol!=m3u8_native][protocol!=m3u8]/bestvideo[vcodec^=avc1][height<=720][fps<=30]+bestaudio/bestvideo[vcodec^=avc1][height<=720]+bestaudio/18/best[height<=720]/best",
+        _ => "bestvideo[vcodec^=avc1][height<=360][protocol^=http][protocol!=m3u8_native][protocol!=m3u8]+bestaudio[acodec^=mp4a][protocol^=http][protocol!=m3u8_native][protocol!=m3u8]/18/bestvideo[vcodec^=avc1][height<=480]+bestaudio[acodec^=mp4a]/bestvideo[vcodec^=avc1][height<=480]+bestaudio/best[height<=480]/best",
+    };
+    let watch_url = format!("https://www.youtube.com/watch?v={id}");
+
+    let out = match yt_dlp_command(yt_dlp, svc.cookies_path.as_deref())
+        .args([
+            "--no-playlist",
+            "--no-warnings",
+            "--print",
+            "%(title)s",
+            "--print",
+            "%(vcodec)s",
+            "--print",
+            "%(acodec)s",
+            "--print",
+            "%(duration)s",
+            "-g",
+            "-f",
+            fmt,
+            "--",
+            &watch_url,
+        ])
+        .output()
+        .await
+    {
+        Ok(o) => o,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("yt-dlp failed: {e}")),
+    };
+    if !out.status.success() {
+        let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return json_error(
+            StatusCode::BAD_GATEWAY,
+            if err_txt.is_empty() { "Failed to resolve video streams".into() } else { err_txt },
+        );
+    }
+
+    let (title, vcodec, acodec, duration_secs, urls) =
+        match parse_yt_dlp_prepare(&String::from_utf8_lossy(&out.stdout)) {
+            Ok(parsed) => parsed,
+            Err(e) => return json_error(StatusCode::BAD_GATEWAY, e),
+        };
+
+    let key = format!("{id}_{quality}_{start}");
+    let session_dir = hls_root.join(&key);
+    if let Err(e) = tokio::fs::create_dir_all(&session_dir).await {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to create HLS dir: {e}"));
+    }
+
+    let m3u8_path = session_dir.join("index.m3u8");
+    let seg_pattern = session_dir.join("seg_%04d.ts");
+    let seg0_path = session_dir.join("seg_0000.ts");
+    let seg1_path = session_dir.join("seg_0001.ts");
+
+    let (mode, args) = build_ffmpeg_args(
+        quality,
+        &vcodec,
+        &acodec,
+        &urls,
+        start,
+        &seg_pattern,
+        &m3u8_path,
+    );
+
+    let mut child = match Command::new(ffmpeg)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("ffmpeg spawn failed: {e}")),
+    };
+
+    let stderr_buf = Arc::new(Mutex::new(String::new()));
+    if let Some(mut stderr) = child.stderr.take() {
+        let buf_clone = stderr_buf.clone();
+        tokio::spawn(async move {
+            let mut chunk = [0u8; 1024];
+            while let Ok(n) = stderr.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                let mut guard = buf_clone.lock().await;
+                if guard.len() < 4096 {
+                    guard.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                }
+            }
+        });
+    }
+
+    *svc.active_ffmpeg.lock().await = Some(child);
+
+    let deadline = Instant::now() + HLS_READY_TIMEOUT;
+    loop {
+        if is_hls_ready(&m3u8_path, &seg0_path, &seg1_path).await {
+            return (
+                StatusCode::OK,
+                Json(PrepareResponse {
+                    hls_url: format!("/api/yt/hls/{key}/index.m3u8"),
+                    title,
+                    mode,
+                    duration_secs,
+                    start,
+                }),
+            )
+                .into_response();
+        }
+
+        let exited = {
+            let mut guard = svc.active_ffmpeg.lock().await;
+            match guard.as_mut() {
+                Some(c) => match c.try_wait() {
+                    Ok(Some(status)) => {
+                        *guard = None;
+                        Some(status.success())
+                    }
+                    Ok(None) => None,
+                    Err(_) => Some(false),
+                },
+                None => Some(false),
+            }
+        };
+
+        if let Some(success) = exited {
+            if success && is_hls_ready(&m3u8_path, &seg0_path, &seg1_path).await {
+                return (
+                    StatusCode::OK,
+                    Json(PrepareResponse {
+                        hls_url: format!("/api/yt/hls/{key}/index.m3u8"),
+                        title,
+                        mode,
+                        duration_secs,
+                        start,
+                    }),
+                )
+                    .into_response();
+            }
+            sleep(Duration::from_millis(50)).await;
+            let err_msg = stderr_buf.lock().await.trim().to_string();
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                if err_msg.is_empty() {
+                    "ffmpeg exited before producing HLS segments".into()
+                } else {
+                    format!("ffmpeg failed: {err_msg}")
+                },
+            );
+        }
+
+        if Instant::now() >= deadline {
+            svc.kill_active_ffmpeg().await;
+            return json_error(StatusCode::GATEWAY_TIMEOUT, "Timed out waiting for HLS stream");
+        }
+        sleep(HLS_POLL_INTERVAL).await;
+    }
+}
+
+pub fn parse_byte_range(header: &str, total: usize) -> Option<(usize, usize)> {
+    if total == 0 {
+        return None;
+    }
+    let (unit, spec) = header.trim().split_once('=')?;
+    if !unit.trim().eq_ignore_ascii_case("bytes") || spec.contains(',') {
+        return None;
+    }
+    let (start_str, end_str) = spec.split_once('-')?;
+    let start: usize = start_str.trim().parse().ok()?;
+    if start >= total {
+        return None;
+    }
+    let end = if end_str.trim().is_empty() {
+        total - 1
+    } else {
+        let parsed_end: usize = end_str.trim().parse().ok()?;
+        if parsed_end < start {
+            return None;
+        }
+        parsed_end.min(total - 1)
+    };
+    Some((start, end))
+}
+
+async fn handle_hls(
+    Path((key, file)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if !validate_hls_key(&key) || !validate_hls_file(&file) {
+        return json_error(StatusCode::BAD_REQUEST, "Invalid HLS key or file name");
+    }
+    let path = hls_root_dir().join(&key).join(&file);
+    let data = match tokio::fs::read(&path).await {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return json_error(StatusCode::NOT_FOUND, "HLS segment not found");
+        }
+        Err(e) => {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("HLS read error: {e}"));
+        }
+    };
+
+    let (content_type, cache_control) = if file == "index.m3u8" {
+        ("application/vnd.apple.mpegurl", "no-cache")
+    } else {
+        ("video/mp2t", "public, max-age=3600")
+    };
+
+    let total = data.len();
+    if let Some(range_val) = headers.get(header::RANGE) {
+        let Some((start, end)) = range_val
+            .to_str()
+            .ok()
+            .and_then(|s| parse_byte_range(s, total))
+        else {
+            return (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                [
+                    (header::CONTENT_RANGE, format!("bytes */{total}")),
+                    (header::ACCEPT_RANGES, "bytes".to_string()),
+                ],
+            )
+                .into_response();
+        };
+        let slice = data[start..=end].to_vec();
+        let len = slice.len();
+        return (
+            StatusCode::PARTIAL_CONTENT,
+            [
+                (header::CONTENT_TYPE, content_type.to_string()),
+                (header::CACHE_CONTROL, cache_control.to_string()),
+                (header::ACCEPT_RANGES, "bytes".to_string()),
+                (header::CONTENT_RANGE, format!("bytes {start}-{end}/{total}")),
+                (header::CONTENT_LENGTH, len.to_string()),
+            ],
+            slice,
+        )
+            .into_response();
+    }
+
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, cache_control),
+            (header::ACCEPT_RANGES, "bytes"),
+        ],
+        data,
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_video_id() {
+        assert!(validate_video_id("dQw4w9WgXcQ"));
+        assert!(validate_video_id("a_B-1234567"));
+        assert!(!validate_video_id(""));
+        assert!(!validate_video_id("short"));
+        assert!(!validate_video_id("toolong12345"));
+        assert!(!validate_video_id("bad/chars12"));
+        assert!(!validate_video_id("bad.chars12"));
+    }
+
+    #[test]
+    fn test_extract_video_id_from_url() {
+        assert_eq!(
+            extract_video_id_from_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            Some("dQw4w9WgXcQ".into())
+        );
+        assert_eq!(
+            extract_video_id_from_url("https://m.youtube.com/watch?app=desktop&v=dQw4w9WgXcQ&t=12s"),
+            Some("dQw4w9WgXcQ".into())
+        );
+        assert_eq!(
+            extract_video_id_from_url("https://youtu.be/dQw4w9WgXcQ?si=xyz"),
+            Some("dQw4w9WgXcQ".into())
+        );
+        assert_eq!(
+            extract_video_id_from_url("https://www.youtube.com/shorts/a_B-1234567?feature=share"),
+            Some("a_B-1234567".into())
+        );
+        assert_eq!(
+            extract_video_id_from_url("https://www.youtube.com/watch?v=too_short"),
+            None
+        );
+        assert_eq!(
+            extract_video_id_from_url("lofi hip hop beats"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_validate_hls_key_and_file() {
+        assert!(validate_hls_key("dQw4w9WgXcQ_720_0"));
+        assert!(validate_hls_key("dQw4w9WgXcQ_audio_86400"));
+        assert!(validate_hls_key("abc-123_XYZ"));
+        assert!(validate_hls_key(&"a".repeat(48)));
+        assert!(!validate_hls_key(""));
+        assert!(!validate_hls_key(".."));
+        assert!(!validate_hls_key("a/b"));
+        assert!(!validate_hls_key("a\\b"));
+        assert!(!validate_hls_key(&"a".repeat(49)));
+
+        assert!(validate_hls_file("index.m3u8"));
+        assert!(validate_hls_file("seg_0000.ts"));
+        assert!(validate_hls_file("seg_1234.ts"));
+        assert!(!validate_hls_file("../index.m3u8"));
+        assert!(!validate_hls_file("seg_000.ts"));
+        assert!(!validate_hls_file("seg_00000.ts"));
+        assert!(!validate_hls_file("seg_abcd.ts"));
+        assert!(!validate_hls_file("other.mp4"));
+    }
+
+    #[test]
+    fn test_parse_yt_dlp_prepare() {
+        let live = "lofi radio\navc1.4D401F\nNA\nNA\nhttps://v.example/a.m3u8\nhttps://a.example/b.m3u8\n";
+        let (t, vc, ac, dur, urls) = parse_yt_dlp_prepare(live).unwrap();
+        assert_eq!(t, "lofi radio");
+        assert_eq!(vc, "avc1.4D401F");
+        assert_eq!(ac, "NA");
+        assert_eq!(dur, None);
+        assert_eq!(urls.len(), 2);
+
+        let single = "single\navc1.42001E\nmp4a.40.2\n212.6\nhttps://v.example/18.mp4\n";
+        let (t, vc, ac, dur, urls) = parse_yt_dlp_prepare(single).unwrap();
+        assert_eq!(t, "single");
+        assert_eq!(vc, "avc1.42001E");
+        assert_eq!(ac, "mp4a.40.2");
+        assert_eq!(dur, Some(213));
+        assert_eq!(urls.len(), 1);
+    }
+
+    #[test]
+    fn test_build_ffmpeg_args_audio_and_seek() {
+        let seg = StdPath::new("/tmp/seg_%04d.ts");
+        let m3u8 = StdPath::new("/tmp/index.m3u8");
+        let urls = vec!["https://a.example/m4a".to_string()];
+
+        let (mode, args) = build_ffmpeg_args("audio", "none", "mp4a.40.2", &urls, 120, seg, m3u8);
+        assert_eq!(mode, "audio");
+        assert!(args.windows(3).any(|w| w == ["-ss", "120", "-i"]));
+        assert!(args.contains(&"-vn".to_string()));
+        assert!(args.windows(2).any(|w| w == ["-c:a", "copy"]));
+
+        let (mode, args) = build_ffmpeg_args("audio", "none", "opus", &urls, 0, seg, m3u8);
+        assert_eq!(mode, "audio");
+        assert!(!args.contains(&"-ss".to_string()));
+        assert!(args.windows(4).any(|w| w == ["-c:a", "aac", "-b:a", "128k"]));
+
+        let dual = vec!["https://v.example/v".into(), "https://a.example/a".into()];
+        let (mode, args) = build_ffmpeg_args("360", "avc1.4d401e", "mp4a.40.2", &dual, 45, seg, m3u8);
+        assert_eq!(mode, "copy");
+        assert_eq!(args.windows(3).filter(|w| *w == ["-ss", "45", "-i"]).count(), 2);
+    }
+
+    #[test]
+    fn test_parse_sponsor_segments() {
+        let json = r#"[
+            {"segment": [12.5, 45.2], "category": "sponsor"},
+            {"segment": [0.0, 5.0], "category": "intro"},
+            {"segment": [50.0, 40.0], "category": "outro"},
+            {"segment": [-1.0, 2.0], "category": "sponsor"},
+            {"segment": [10.0, 20.0], "category": ""}
+        ]"#;
+        let segs = parse_sponsor_segments(json);
+        assert_eq!(
+            segs,
+            vec![
+                SponsorSegment { start: 12.5, end: 45.2, category: "sponsor".into() },
+                SponsorSegment { start: 0.0, end: 5.0, category: "intro".into() },
+            ]
+        );
+        assert!(parse_sponsor_segments("not json").is_empty());
+        assert!(parse_sponsor_segments("[]").is_empty());
+    }
+
+    #[test]
+    fn test_decode_base64() {
+        assert_eq!(decode_base64("SGVsbG8=").as_deref(), Some(b"Hello".as_slice()));
+        assert_eq!(decode_base64("TWE=\n").as_deref(), Some(b"Ma".as_slice()));
+        assert_eq!(decode_base64("TQ==").as_deref(), Some(b"M".as_slice()));
+        assert_eq!(decode_base64("SGVs=bG8="), None);
+        assert_eq!(decode_base64("!!!"), None);
+    }
+
+    #[test]
+    fn test_parse_byte_range() {
+        assert_eq!(parse_byte_range("bytes=0-1", 100), Some((0, 1)));
+        assert_eq!(parse_byte_range("bytes=10-", 100), Some((10, 99)));
+        assert_eq!(parse_byte_range("bytes=0-999", 100), Some((0, 99)));
+        assert_eq!(parse_byte_range("bytes=100-", 100), None);
+        assert_eq!(parse_byte_range("bytes=5-2", 100), None);
+        assert_eq!(parse_byte_range("bytes=-5", 100), None);
+        assert_eq!(parse_byte_range("bytes=0-1,2-3", 100), None);
+        assert_eq!(parse_byte_range("items=0-1", 100), None);
+        assert_eq!(parse_byte_range("bytes=abc-def", 100), None);
+        assert_eq!(parse_byte_range("bytes=", 100), None);
+        assert_eq!(parse_byte_range("bytes=0-0", 0), None);
+    }
+}
