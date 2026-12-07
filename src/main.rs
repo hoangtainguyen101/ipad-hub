@@ -12,7 +12,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use std::{net::UdpSocket, sync::Arc, time::Instant};
+use std::{io::Write, net::UdpSocket, sync::Arc, time::Instant};
 
 const NO_CACHE: &str = "no-cache, no-store, must-revalidate";
 
@@ -144,7 +144,7 @@ async fn auth_login(
         )
             .into_response();
     }
-    let cookie = format!("hub_pin={expected}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax");
+    let cookie = format!("hub_pin={expected}; Path=/; Max-Age=31536000; HttpOnly");
     (
         StatusCode::OK,
         [(header::SET_COOKIE, cookie)],
@@ -187,6 +187,7 @@ async fn log_requests(req: Request, next: Next) -> Response {
             status.as_u16(),
             start.elapsed().as_millis()
         );
+        let _ = std::io::stdout().flush();
     }
     res
 }
@@ -248,6 +249,7 @@ async fn main() {
     );
     println!("  Nhan Ctrl+C de tat server.");
     println!("==========================================");
+    let _ = std::io::stdout().flush();
 
     let _ = axum::serve(listener, app)
         .with_graceful_shutdown(async {

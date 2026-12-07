@@ -190,7 +190,7 @@
       }
       done = true;
       if (xhr.status === 0) {
-        cb("Không kết nối được máy chủ PC", null);
+        cb("Không kết nối được máy chủ", null);
         return;
       }
       var data = null;
@@ -214,12 +214,12 @@
     xhr.ontimeout = function () {
       if (done) { return; }
       done = true;
-      cb("Hết thời gian chờ máy chủ", null);
+      cb("Hết thời gian chờ (server cloud có thể đang khởi động — bấm thử lại sau 10 giây)", null);
     };
     xhr.onerror = function () {
       if (done) { return; }
       done = true;
-      cb("Không kết nối được máy chủ PC", null);
+      cb("Không kết nối được máy chủ", null);
     };
     xhr.send(body ? JSON.stringify(body) : null);
   }
@@ -667,7 +667,7 @@
     }
     ytTab = "search";
     ytStatus.innerHTML = "Đang tìm kiếm trên YouTube...";
-    xhrJson("GET", "/api/yt/search?q=" + encodeURIComponent(q), null, 20000, function (err, data) {
+    xhrJson("GET", "/api/yt/search?q=" + encodeURIComponent(q), null, 25000, function (err, data) {
       if (err) {
         ytStatus.innerHTML = "Lỗi tìm kiếm: " + err;
         return;
@@ -703,7 +703,7 @@
     readerStatus.innerHTML = "Đang tải trang...";
     clearNode(readerContent);
 
-    xhrJson("GET", "/api/reader/fetch?url=" + encodeURIComponent(target), null, 20000, function (err, data) {
+    xhrJson("GET", "/api/reader/fetch?url=" + encodeURIComponent(target), null, 25000, function (err, data) {
       if (err || !data) {
         readerStatus.innerHTML = "Lỗi tải trang: " + (err || "Không xác định");
         return;

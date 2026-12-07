@@ -14,9 +14,10 @@ use std::{
     path::PathBuf,
     process::Stdio,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     process::{Child, Command},
@@ -47,6 +48,7 @@ struct BrowserSession {
     current_url: Arc<RwLock<String>>,
     size: RwLock<(u32, u32)>,
     alive: Arc<AtomicBool>,
+    last_activity: Arc<AtomicU64>,
 }
 
 #[derive(Deserialize)]
@@ -131,7 +133,7 @@ impl BrowserService {
         guard.as_ref().filter(|s| s.alive.load(Ordering::SeqCst)).cloned()
     }
 
-    async fn ensure_started(&self) -> Result<Arc<BrowserSession>, (StatusCode, String)> {
+    async fn ensure_started(self: &Arc<Self>) -> Result<Arc<BrowserSession>, (StatusCode, String)> {
         if let Some(s) = self.active_session().await {
             return Ok(s);
         }
@@ -150,10 +152,58 @@ impl BrowserService {
         let sess = Arc::new(
             BrowserSession::launch(chrome)
                 .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?,
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format_launch_error(cfg!(target_os = "linux"), &e)))?,
         );
         *self.session.write().await = Some(sess.clone());
+        self.spawn_idle_reaper(&sess);
         Ok(sess)
+    }
+
+    fn spawn_idle_reaper(self: &Arc<Self>, sess: &Arc<BrowserSession>) {
+        let svc_weak = Arc::downgrade(self);
+        let sess_weak = Arc::downgrade(sess);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(15));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let (Some(svc), Some(sess)) = (svc_weak.upgrade(), sess_weak.upgrade()) else {
+                    break;
+                };
+                let alive = sess.alive.load(Ordering::SeqCst);
+                let last = sess.last_activity.load(Ordering::SeqCst);
+                if is_session_idle_or_dead(alive, last, unix_now_secs()) {
+                    let mut guard = svc.session.write().await;
+                    if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &sess)) {
+                        *guard = None;
+                        drop(guard);
+                        sess.cleanup().await;
+                    }
+                    break;
+                }
+            }
+        });
+    }
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn is_session_idle_or_dead(alive: bool, last_activity: u64, now: u64) -> bool {
+    !alive || now.saturating_sub(last_activity) > 90
+}
+
+fn format_launch_error(is_linux: bool, err: &str) -> String {
+    if is_linux {
+        format!(
+            "Không mở được Chrome (có thể thiếu RAM trên cloud miễn phí — hãy dùng Đọc Báo 60fps hoặc chạy qua PC): {err}"
+        )
+    } else {
+        err.to_string()
     }
 }
 
@@ -180,6 +230,16 @@ impl BrowserSession {
             "--no-sandbox",
             "--disable-setuid-sandbox",
             "--disable-dev-shm-usage",
+            "--disable-extensions",
+            "--disable-sync",
+            "--disable-background-networking",
+            "--disable-default-apps",
+            "--disable-translate",
+            "--metrics-recording-only",
+            "--mute-audio",
+            "--no-zygote",
+            "--renderer-process-limit=1",
+            "--js-flags=--max-old-space-size=128",
         ]);
         let mut child = cmd
             .arg("about:blank")
@@ -230,6 +290,7 @@ impl BrowserSession {
             current_url,
             size: RwLock::new((DEFAULT_WIDTH, DEFAULT_HEIGHT)),
             alive,
+            last_activity: Arc::new(AtomicU64::new(unix_now_secs())),
         };
 
         sess.call("Page.enable", json!({})).await?;
@@ -245,6 +306,10 @@ impl BrowserSession {
         .await?;
         sess.start_screencast(DEFAULT_WIDTH, DEFAULT_HEIGHT).await?;
         Ok(sess)
+    }
+
+    fn touch(&self) {
+        self.last_activity.store(unix_now_secs(), Ordering::SeqCst);
     }
 
     async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
@@ -436,6 +501,7 @@ async fn handle_open(
         Ok(s) => s,
         Err((code, msg)) => return err_resp(code, msg),
     };
+    sess.touch();
 
     *sess.current_url.write().await = target_url.clone();
     let mut seq_rx = sess.frame_seq.subscribe();
@@ -459,6 +525,7 @@ async fn handle_frame(State(svc): State<Arc<BrowserService>>) -> Response {
     let Some(sess) = svc.active_session().await else {
         return err_resp(StatusCode::SERVICE_UNAVAILABLE, "browser not running");
     };
+    sess.touch();
 
     let mut bytes = sess.frame.read().await.clone();
     if bytes.is_empty() {
@@ -481,6 +548,7 @@ async fn handle_frame(State(svc): State<Arc<BrowserService>>) -> Response {
 
 async fn handle_seq(State(svc): State<Arc<BrowserService>>) -> Response {
     let payload = if let Some(sess) = svc.active_session().await {
+        sess.touch();
         let seq = *sess.frame_seq.borrow();
         let url = sess.current_url.read().await.clone();
         let (width, height) = *sess.size.read().await;
@@ -503,6 +571,7 @@ async fn handle_input(
     let Some(sess) = svc.active_session().await else {
         return err_resp(StatusCode::SERVICE_UNAVAILABLE, "browser not running");
     };
+    sess.touch();
 
     let mut seq_rx = sess.frame_seq.subscribe();
     if let Err((code, msg)) = dispatch_input(&sess, cmd).await {
@@ -1041,11 +1110,13 @@ mod tests {
             current_url: Arc::new(RwLock::new("https://example.com".to_string())),
             size: RwLock::new((800, 520)),
             alive: Arc::new(AtomicBool::new(true)),
+            last_activity: Arc::new(AtomicU64::new(0)),
         });
-        *svc.session.write().await = Some(sess);
+        *svc.session.write().await = Some(sess.clone());
 
         let resp = handle_seq(State(svc)).await;
         assert_eq!(resp.status(), StatusCode::OK);
+        assert!(sess.last_activity.load(Ordering::SeqCst) > 0);
         assert_eq!(resp.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
         let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
         let v: Value = serde_json::from_slice(&body).unwrap();
@@ -1053,5 +1124,17 @@ mod tests {
             v,
             json!({ "running": true, "seq": 42, "url": "https://example.com", "width": 800, "height": 520 })
         );
+    }
+
+    #[test]
+    fn test_idle_reaper_and_launch_error() {
+        assert!(!is_session_idle_or_dead(true, 100, 190));
+        assert!(is_session_idle_or_dead(true, 100, 191));
+        assert!(is_session_idle_or_dead(false, 190, 190));
+
+        let linux_err = format_launch_error(true, "oom");
+        assert!(linux_err.contains("Không mở được Chrome"));
+        assert!(linux_err.ends_with(": oom"));
+        assert_eq!(format_launch_error(false, "oom"), "oom");
     }
 }

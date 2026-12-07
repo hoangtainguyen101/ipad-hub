@@ -313,6 +313,21 @@ fn parse_duration_str(s: &str) -> Option<u64> {
     if s.is_empty() || s.eq_ignore_ascii_case("na") || s.eq_ignore_ascii_case("none") {
         return None;
     }
+    if s.contains(':') {
+        let parts: Vec<u64> = s
+            .split(':')
+            .map(|p| p.trim().parse::<u64>().ok())
+            .collect::<Option<Vec<_>>>()?;
+        return match parts.as_slice() {
+            [m, sec] if *sec < 60 => Some(m.saturating_mul(60).saturating_add(*sec)),
+            [h, m, sec] if *m < 60 && *sec < 60 => Some(
+                h.saturating_mul(3600)
+                    .saturating_add(m.saturating_mul(60))
+                    .saturating_add(*sec),
+            ),
+            _ => None,
+        };
+    }
     let secs: f64 = s.parse().ok()?;
     (secs.is_finite() && secs >= 0.0).then(|| secs.round() as u64)
 }
@@ -331,67 +346,186 @@ fn format_duration(total: Option<u64>) -> String {
     }
 }
 
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 3);
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn extract_balanced_json_object(s: &str) -> Option<&str> {
+    let start = s.find('{')?;
+    let bytes = s.as_bytes();
+    let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
+    for (i, &b) in bytes.iter().enumerate().skip(start) {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&s[start..=i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn extract_yt_initial_data_items(html: &str) -> Result<Vec<SearchItem>, String> {
+    let marker = html
+        .find("var ytInitialData = ")
+        .map(|i| i + "var ytInitialData = ".len())
+        .or_else(|| html.find("ytInitialData = ").map(|i| i + "ytInitialData = ".len()))
+        .ok_or_else(|| "ytInitialData not found in YouTube HTML".to_string())?;
+    let json_str = extract_balanced_json_object(&html[marker..])
+        .ok_or_else(|| "Incomplete ytInitialData JSON".to_string())?;
+    let root: Value = serde_json::from_str(json_str)
+        .map_err(|e| format!("Invalid ytInitialData JSON: {e}"))?;
+
+    let mut items = Vec::new();
+    let Some(sections) = root
+        .pointer("/contents/twoColumnSearchResultsRenderer/primaryContents/sectionListRenderer/contents")
+        .and_then(Value::as_array)
+    else {
+        return Ok(items);
+    };
+
+    'outer: for section in sections {
+        let Some(contents) = section
+            .pointer("/itemSectionRenderer/contents")
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for entry in contents {
+            let Some(vr) = entry.get("videoRenderer") else {
+                continue;
+            };
+            let Some(id) = vr.get("videoId").and_then(Value::as_str) else {
+                continue;
+            };
+            if !validate_video_id(id) {
+                continue;
+            }
+            let title = vr
+                .pointer("/title/runs/0/text")
+                .or_else(|| vr.pointer("/title/simpleText"))
+                .and_then(Value::as_str)
+                .unwrap_or("Untitled")
+                .to_string();
+            let channel = vr
+                .pointer("/ownerText/runs/0/text")
+                .or_else(|| vr.pointer("/longBylineText/runs/0/text"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let duration = vr
+                .pointer("/lengthText/simpleText")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let duration_secs = parse_duration_str(&duration);
+            items.push(SearchItem {
+                id: id.to_string(),
+                title,
+                channel,
+                duration,
+                duration_secs,
+                thumb: format!("/api/yt/thumb/{id}"),
+            });
+            if items.len() >= 12 {
+                break 'outer;
+            }
+        }
+    }
+    Ok(items)
+}
+
+async fn search_youtube_web(
+    http: &reqwest::Client,
+    query: &str,
+) -> Result<Vec<SearchItem>, String> {
+    let url = format!(
+        "https://www.youtube.com/results?search_query={}&hl=vi&gl=VN",
+        percent_encode(query)
+    );
+    let resp = http
+        .get(&url)
+        .header(
+            header::USER_AGENT,
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        )
+        .header(header::ACCEPT_LANGUAGE, "vi-VN,vi;q=0.9")
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .map_err(|e| format!("YouTube web search request failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("YouTube web search HTTP {}", resp.status()));
+    }
+    let html = resp
+        .text()
+        .await
+        .map_err(|e| format!("YouTube web search read failed: {e}"))?;
+    extract_yt_initial_data_items(&html)
+}
+
 fn yt_dlp_command(yt_dlp: &StdPath, cookies_path: Option<&StdPath>) -> Command {
     let mut cmd = Command::new(yt_dlp);
-    cmd.stdin(Stdio::null());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     if let Some(cookies) = cookies_path {
         cmd.arg("--cookies").arg(cookies);
     }
     cmd
 }
 
-async fn handle_search(
-    State(svc): State<Arc<YoutubeService>>,
-    Query(query): Query<SearchQuery>,
-) -> Response {
-    let q = query.q.unwrap_or_default();
-    let q = q.trim();
-    if q.is_empty() {
-        return json_error(StatusCode::BAD_REQUEST, "Query 'q' must not be empty");
+async fn run_yt_dlp(mut cmd: Command, timeout_secs: u64) -> Result<std::process::Output, (StatusCode, String)> {
+    let child = cmd
+        .spawn()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("yt-dlp failed: {e}")))?;
+    match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output()).await {
+        Ok(Ok(out)) => Ok(out),
+        Ok(Err(e)) => Err((StatusCode::INTERNAL_SERVER_ERROR, format!("yt-dlp failed: {e}"))),
+        Err(_) => Err((StatusCode::GATEWAY_TIMEOUT, "yt-dlp timed out".to_string())),
     }
-    let Some(yt_dlp) = svc.yt_dlp.as_ref() else {
-        return json_error(StatusCode::SERVICE_UNAVAILABLE, "yt-dlp not found");
-    };
+}
 
-    let direct_id = if validate_video_id(q) {
-        Some(q.to_string())
-    } else {
-        extract_video_id_from_url(q)
-    };
-
-    let mut cmd = yt_dlp_command(yt_dlp, svc.cookies_path.as_deref());
-    if let Some(id) = direct_id {
-        let watch_url = format!("https://www.youtube.com/watch?v={id}");
-        cmd.args(["--dump-single-json", "--no-warnings", "--", &watch_url]);
-    } else {
-        cmd.args([
-            "--dump-single-json",
-            "--flat-playlist",
-            "--no-warnings",
-            "--default-search",
-            "ytsearch12",
-            "--",
-            q,
-        ]);
+fn fallback_search_item(id: &str) -> SearchItem {
+    SearchItem {
+        id: id.to_string(),
+        title: id.to_string(),
+        channel: String::new(),
+        duration: String::new(),
+        duration_secs: None,
+        thumb: format!("/api/yt/thumb/{id}"),
     }
+}
 
-    let out = match cmd.output().await {
-        Ok(o) => o,
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("yt-dlp failed: {e}")),
-    };
-    if !out.status.success() {
-        let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return json_error(
-            StatusCode::BAD_GATEWAY,
-            if err_txt.is_empty() { "yt-dlp search failed".into() } else { err_txt },
-        );
-    }
-
-    let root: Value = match serde_json::from_slice(&out.stdout) {
-        Ok(v) => v,
-        Err(e) => return json_error(StatusCode::BAD_GATEWAY, format!("Invalid yt-dlp JSON: {e}")),
-    };
-
+fn parse_yt_dlp_search_items(stdout: &[u8]) -> Result<Vec<SearchItem>, String> {
+    let root: Value =
+        serde_json::from_slice(stdout).map_err(|e| format!("Invalid yt-dlp JSON: {e}"))?;
     let entries: Vec<&Value> = match root.get("entries").and_then(Value::as_array) {
         Some(arr) => arr.iter().collect(),
         None => vec![&root],
@@ -427,8 +561,85 @@ async fn handle_search(
             thumb: format!("/api/yt/thumb/{id}"),
         });
     }
+    Ok(items)
+}
 
-    (StatusCode::OK, Json(SearchResponse { items })).into_response()
+async fn handle_search(
+    State(svc): State<Arc<YoutubeService>>,
+    Query(query): Query<SearchQuery>,
+) -> Response {
+    let q = query.q.unwrap_or_default();
+    let q = q.trim();
+    if q.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "Query 'q' must not be empty");
+    }
+
+    let direct_id = if validate_video_id(q) {
+        Some(q.to_string())
+    } else {
+        extract_video_id_from_url(q)
+    };
+
+    if let Some(id) = direct_id {
+        if let Some(yt_dlp) = svc.yt_dlp.as_ref() {
+            let mut cmd = yt_dlp_command(yt_dlp, svc.cookies_path.as_deref());
+            let watch_url = format!("https://www.youtube.com/watch?v={id}");
+            cmd.args(["--dump-single-json", "--no-warnings", "--", &watch_url]);
+            if let Ok(out) = run_yt_dlp(cmd, 15).await {
+                if out.status.success() {
+                    if let Ok(items) = parse_yt_dlp_search_items(&out.stdout) {
+                        if !items.is_empty() {
+                            return (StatusCode::OK, Json(SearchResponse { items })).into_response();
+                        }
+                    }
+                }
+            }
+        }
+        return (
+            StatusCode::OK,
+            Json(SearchResponse {
+                items: vec![fallback_search_item(&id)],
+            }),
+        )
+            .into_response();
+    }
+
+    if let Ok(items) = search_youtube_web(&svc.http, q).await {
+        if !items.is_empty() {
+            return (StatusCode::OK, Json(SearchResponse { items })).into_response();
+        }
+    }
+
+    let Some(yt_dlp) = svc.yt_dlp.as_ref() else {
+        return json_error(StatusCode::SERVICE_UNAVAILABLE, "yt-dlp not found");
+    };
+    let mut cmd = yt_dlp_command(yt_dlp, svc.cookies_path.as_deref());
+    cmd.args([
+        "--dump-single-json",
+        "--flat-playlist",
+        "--no-warnings",
+        "--default-search",
+        "ytsearch12",
+        "--",
+        q,
+    ]);
+
+    let out = match run_yt_dlp(cmd, 15).await {
+        Ok(o) => o,
+        Err((status, msg)) => return json_error(status, msg),
+    };
+    if !out.status.success() {
+        let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return json_error(
+            StatusCode::BAD_GATEWAY,
+            if err_txt.is_empty() { "yt-dlp search failed".into() } else { err_txt },
+        );
+    }
+
+    match parse_yt_dlp_search_items(&out.stdout) {
+        Ok(items) => (StatusCode::OK, Json(SearchResponse { items })).into_response(),
+        Err(msg) => json_error(StatusCode::BAD_GATEWAY, msg),
+    }
 }
 
 async fn handle_thumb(
@@ -717,32 +928,43 @@ async fn handle_prepare(
     };
     let watch_url = format!("https://www.youtube.com/watch?v={id}");
 
-    let out = match yt_dlp_command(yt_dlp, svc.cookies_path.as_deref())
-        .args([
-            "--no-playlist",
-            "--no-warnings",
-            "--print",
-            "%(title)s",
-            "--print",
-            "%(vcodec)s",
-            "--print",
-            "%(acodec)s",
-            "--print",
-            "%(duration)s",
-            "-g",
-            "-f",
-            fmt,
-            "--",
-            &watch_url,
-        ])
-        .output()
-        .await
-    {
+    let mut cmd = yt_dlp_command(yt_dlp, svc.cookies_path.as_deref());
+    cmd.args(["--socket-timeout", "10"]);
+    cmd.args([
+        "--no-playlist",
+        "--no-warnings",
+        "--print",
+        "%(title)s",
+        "--print",
+        "%(vcodec)s",
+        "--print",
+        "%(acodec)s",
+        "--print",
+        "%(duration)s",
+        "-g",
+        "-f",
+        fmt,
+        "--",
+        &watch_url,
+    ]);
+
+    let out = match run_yt_dlp(cmd, 20).await {
         Ok(o) => o,
-        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, format!("yt-dlp failed: {e}")),
+        Err((status, msg)) => return json_error(status, msg),
     };
     if !out.status.success() {
         let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let err_lower = err_txt.to_ascii_lowercase();
+        if err_lower.contains("sign in to confirm")
+            || err_lower.contains("not a bot")
+            || err_lower.contains("429")
+            || err_lower.contains("bot")
+        {
+            return json_error(
+                StatusCode::BAD_GATEWAY,
+                "YouTube đang chặn IP server cloud (bot-check). Hãy thêm YT_COOKIES_B64 trên Render hoặc xem qua PC ở nhà.",
+            );
+        }
         return json_error(
             StatusCode::BAD_GATEWAY,
             if err_txt.is_empty() { "Failed to resolve video streams".into() } else { err_txt },
@@ -1115,5 +1337,32 @@ mod tests {
         assert_eq!(parse_byte_range("bytes=abc-def", 100), None);
         assert_eq!(parse_byte_range("bytes=", 100), None);
         assert_eq!(parse_byte_range("bytes=0-0", 0), None);
+    }
+
+    #[test]
+    fn test_parse_duration_str() {
+        assert_eq!(parse_duration_str("3:45"), Some(225));
+        assert_eq!(parse_duration_str("1:02:03"), Some(3723));
+        assert_eq!(parse_duration_str(""), None);
+        assert_eq!(parse_duration_str("NA"), None);
+        assert_eq!(parse_duration_str("212.6"), Some(213));
+    }
+
+    #[test]
+    fn test_extract_yt_initial_data_items() {
+        let html = r#"<!doctype html><html><head></head><body><script>var ytInitialData = {"contents":{"twoColumnSearchResultsRenderer":{"primaryContents":{"sectionListRenderer":{"contents":[{"itemSectionRenderer":{"contents":[{"videoRenderer":{"videoId":"dQw4w9WgXcQ","title":{"runs":[{"text":"Test };</script> Video"}]},"ownerText":{"runs":[{"text":"RickChannel"}]},"lengthText":{"simpleText":"3:45"}}},{"videoRenderer":{"videoId":"a_B-1234567","title":{"simpleText":"Live Stream"},"longBylineText":{"runs":[{"text":"LiveChan"}]}}},{"videoRenderer":{"videoId":"bad","title":{"simpleText":"Skip Me"}}}]}}]}}}}};</script></body></html>"#;
+        let items = extract_yt_initial_data_items(html).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, "dQw4w9WgXcQ");
+        assert_eq!(items[0].title, "Test };</script> Video");
+        assert_eq!(items[0].channel, "RickChannel");
+        assert_eq!(items[0].duration, "3:45");
+        assert_eq!(items[0].duration_secs, Some(225));
+        assert_eq!(items[0].thumb, "/api/yt/thumb/dQw4w9WgXcQ");
+        assert_eq!(items[1].id, "a_B-1234567");
+        assert_eq!(items[1].title, "Live Stream");
+        assert_eq!(items[1].channel, "LiveChan");
+        assert_eq!(items[1].duration, "");
+        assert_eq!(items[1].duration_secs, None);
     }
 }

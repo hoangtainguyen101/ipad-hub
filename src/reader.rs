@@ -9,15 +9,16 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr},
     path::PathBuf,
     process::Stdio,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 use tokio::{
     io::AsyncWriteExt,
     process::Command,
+    sync::Semaphore,
     time::{timeout, Duration},
 };
 
@@ -25,11 +26,15 @@ const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/5
 const MAX_HTML_BYTES: usize = 2_000_000;
 const MAX_IMAGE_BYTES: usize = 3_000_000;
 const MAX_LINKS: usize = 25;
+const MAX_IMAGES: usize = 8;
+const MAX_IMG_CACHE: usize = 32;
 const MIN_LINK_TEXT_LEN: usize = 18;
 
 pub struct ReaderService {
     http: reqwest::Client,
     ffmpeg: Option<PathBuf>,
+    ffmpeg_sem: Semaphore,
+    img_cache: Mutex<HashMap<String, (String, Vec<u8>)>>,
 }
 
 #[derive(Deserialize)]
@@ -62,6 +67,8 @@ impl ReaderService {
         Self {
             http,
             ffmpeg: find_ffmpeg(),
+            ffmpeg_sem: Semaphore::new(1),
+            img_cache: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -345,12 +352,48 @@ async fn handle_fetch(
         .into_response()
 }
 
+fn img_response(content_type: &str, bytes: Vec<u8>) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+fn cache_image(svc: &ReaderService, key: String, content_type: &str, bytes: &[u8]) {
+    let mut cache = svc.img_cache.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= MAX_IMG_CACHE && !cache.contains_key(&key) {
+        if let Some(evict_key) = cache.keys().next().cloned() {
+            cache.remove(&evict_key);
+        }
+    }
+    cache.insert(key, (content_type.to_string(), bytes.to_vec()));
+}
+
 async fn handle_img(
     State(svc): State<Arc<ReaderService>>,
     Query(query): Query<UrlQuery>,
 ) -> Response {
     let raw_url = query.url.unwrap_or_default();
-    let (_, headers, bytes) = match fetch_safe(&svc, &raw_url, MAX_IMAGE_BYTES, false).await {
+    let cache_key = match normalize_url(&raw_url) {
+        Ok(u) => u.to_string(),
+        Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
+    };
+    if let Some((cached_ct, cached_bytes)) = svc
+        .img_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&cache_key)
+        .cloned()
+    {
+        return img_response(&cached_ct, cached_bytes);
+    }
+
+    let (_, headers, bytes) = match fetch_safe(&svc, &cache_key, MAX_IMAGE_BYTES, false).await {
         Ok(res) => res,
         Err((status, msg)) => return json_error(status, msg),
     };
@@ -371,17 +414,14 @@ async fn handle_img(
                 "ffmpeg not available for WebP/AVIF conversion",
             );
         };
+        let _permit = match svc.ffmpeg_sem.acquire().await {
+            Ok(p) => p,
+            Err(_) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "ffmpeg semaphore closed"),
+        };
         match transcode_to_jpeg(ffmpeg, &bytes).await {
             Ok(jpeg) => {
-                return (
-                    StatusCode::OK,
-                    [
-                        (header::CONTENT_TYPE, "image/jpeg"),
-                        (header::CACHE_CONTROL, "public, max-age=3600"),
-                    ],
-                    jpeg,
-                )
-                    .into_response();
+                cache_image(&svc, cache_key, "image/jpeg", &jpeg);
+                return img_response("image/jpeg", jpeg);
             }
             Err(e) => return json_error(StatusCode::BAD_GATEWAY, e),
         }
@@ -399,15 +439,8 @@ async fn handle_img(
         return json_error(StatusCode::BAD_GATEWAY, "Unsupported image content type");
     };
 
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, out_ct),
-            (header::CACHE_CONTROL, "public, max-age=3600"),
-        ],
-        bytes,
-    )
-        .into_response()
+    cache_image(&svc, cache_key, out_ct, &bytes);
+    img_response(out_ct, bytes)
 }
 
 async fn transcode_to_jpeg(ffmpeg: &PathBuf, input: &[u8]) -> Result<Vec<u8>, String> {
@@ -445,7 +478,7 @@ async fn transcode_to_jpeg(ffmpeg: &PathBuf, input: &[u8]) -> Result<Vec<u8>, St
         }
     };
 
-    let ((), wait_res) = timeout(Duration::from_secs(15), async {
+    let ((), wait_res) = timeout(Duration::from_secs(8), async {
         tokio::join!(write_fut, child.wait_with_output())
     })
     .await
@@ -666,6 +699,7 @@ pub fn clean_html(raw: &str, base_url: &Url) -> (String, String, Vec<ReaderLink>
     let mut active_link: Option<(String, String)> = None;
     let mut links: Vec<ReaderLink> = Vec::new();
     let mut seen_links: HashSet<String> = HashSet::new();
+    let mut img_count: usize = 0;
     let mut pre_depth: usize = 0;
 
     let mut pos = 0;
@@ -798,13 +832,16 @@ pub fn clean_html(raw: &str, base_url: &Url) -> (String, String, Vec<ReaderLink>
         }
 
         if tag == "img" && !is_close {
-            let img_url = extract_attr(attrs, "data-src")
-                .and_then(|u| resolve_http_url(base_url, &u))
-                .or_else(|| extract_attr(attrs, "src").and_then(|u| resolve_http_url(base_url, &u)));
-            if let Some(abs) = img_url {
-                html.push_str("<img src=\"/api/reader/img?url=");
-                html.push_str(&percent_encode(&abs));
-                html.push_str("\">");
+            if img_count < MAX_IMAGES {
+                let img_url = extract_attr(attrs, "data-src")
+                    .and_then(|u| resolve_http_url(base_url, &u))
+                    .or_else(|| extract_attr(attrs, "src").and_then(|u| resolve_http_url(base_url, &u)));
+                if let Some(abs) = img_url {
+                    html.push_str("<img src=\"/api/reader/img?url=");
+                    html.push_str(&percent_encode(&abs));
+                    html.push_str("\">");
+                    img_count += 1;
+                }
             }
             continue;
         }
@@ -1053,5 +1090,22 @@ mod tests {
                 url: "https://vnexpress.net/thoi-su/bai-viet-moi.html".into(),
             }]
         );
+    }
+
+    #[test]
+    fn test_clean_html_caps_images_at_max() {
+        let base = Url::parse("https://vnexpress.net/bai.html").unwrap();
+        let mut raw = String::from("<html><body>");
+        for i in 1..=12 {
+            raw.push_str(&format!(r#"<p>Doan {i}</p><img src="/img/{i}.jpg">"#));
+        }
+        raw.push_str(r#"<a href="/next.html">Bai viet tiep theo rat hay</a></body></html>"#);
+
+        let (_, html, links) = clean_html(&raw, &base);
+        assert_eq!(html.matches("<img ").count(), MAX_IMAGES);
+        assert!(html.contains("8.jpg"));
+        assert!(!html.contains("9.jpg"));
+        assert!(html.contains("Doan 12"));
+        assert_eq!(links.len(), 1);
     }
 }
